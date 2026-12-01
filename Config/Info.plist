@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>NETORA</string>
+	<key>CFBundleName</key>
+	<string>NETORA</string>
+	<key>CFBundleExecutable</key>
+	<string>NETORA</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.netora.NETORA</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<key>NSLocationUsageDescription</key>
+	<string>NETORA needs this permission only to read your Wi‑Fi network name (macOS ties Wi‑Fi names to Location Services) so it can track data usage per network. Your location is never read or stored.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>NETORA needs this permission only to read your Wi‑Fi network name (macOS ties Wi‑Fi names to Location Services) so it can track data usage per network. Your location is never read or stored.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>NETORA — local-first network usage monitor.</string>
+</dict>
+</plist>

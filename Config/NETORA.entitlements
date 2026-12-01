@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  NETORA runs with the Hardened Runtime and WITHOUT the App Sandbox:
+  per-application attribution launches Apple's /usr/bin/nettop, which the sandbox forbids.
+  No administrator privileges, kernel extensions or Network Extensions are used.
+  The location entitlement is required by the Hardened Runtime for CoreWLAN to return the
+  Wi-Fi network name (SSID) once the user grants Location Services permission.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.personal-information.location</key>
+	<true/>
+</dict>
+</plist>

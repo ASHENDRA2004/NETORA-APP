@@ -1,0 +1,63 @@
+# XcodeGen spec — generates NETORA.xcodeproj with a proper .app target:
+#   brew install xcodegen && xcodegen generate && open NETORA.xcodeproj
+# (Alternatively open Package.swift directly in Xcode; scripts/build_app.sh produces the .app bundle.)
+name: NETORA
+options:
+  bundleIdPrefix: app.netora
+  deploymentTarget:
+    macOS: "13.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    ARCHS: "$(ARCHS_STANDARD)"
+targets:
+  NetoraCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/NetoraCore
+        excludes: ["Database/schema.sql"]
+    dependencies:
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.netora.NetoraCore
+        GENERATE_INFOPLIST_FILE: YES
+  NETORA:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/NETORA
+        excludes: ["Resources/**"]
+      - path: Sources/NETORA/Resources/AppIcon.icns
+        buildPhase: resources
+    dependencies:
+      - target: NetoraCore
+      - sdk: CoreWLAN.framework
+      - sdk: CoreLocation.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: ServiceManagement.framework
+      - sdk: UserNotifications.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.netora.NETORA
+        INFOPLIST_FILE: Config/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/NETORA.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+  NetoraCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [Tests/NetoraCoreTests]
+    dependencies:
+      - target: NetoraCore
+schemes:
+  NETORA:
+    build:
+      targets:
+        NETORA: all
+        NetoraCoreTests: [test]
+    test:
+      targets: [NetoraCoreTests]

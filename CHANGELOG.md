@@ -28,8 +28,8 @@ First public release.
   (measured on Apple Silicon; see README).
 
 ### Known limitations
-- Signed ad-hoc, not notarized: the first launch of a downloaded copy needs right-click → Open
-  (see README › Install).
+- Signed ad-hoc, not notarized: the first launch of a downloaded copy needs **Open Anyway** in
+  System Settings › Privacy & Security on macOS 15+, or right-click → Open on macOS 13–14 (see README › Install).
 - The Intel slice compiles and links but has not been run on an Intel Mac.
 
 [1.0.0]: https://github.com/ASHENDRA2004/NETORA-APP/releases/tag/v1.0.0

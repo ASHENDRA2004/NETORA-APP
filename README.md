@@ -14,12 +14,16 @@ Swift · SwiftUI · AppKit · Swift Charts · SQLite · macOS 13+ · Apple Silic
 
 1. Download **NETORA-1.0.0.dmg** from the [latest release](https://github.com/ASHENDRA2004/NETORA-APP/releases/latest)
    (or build it yourself, see *Build from source*), open it and drag **NETORA** to **Applications**.
-2. First launch: the app is signed **ad-hoc** (no Apple Developer ID), so Gatekeeper will block a plain double-click
-   on a downloaded copy. Right-click NETORA.app → **Open** → **Open**, or run:
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/NETORA.app
-   ```
-   A copy you built yourself on this Mac is not quarantined and opens normally.
+2. First launch: the app is signed **ad-hoc** (no Apple Developer ID), so macOS blocks a downloaded copy the first
+   time with a message that it can't verify NETORA. Click **Done**, then:
+   * **macOS 15 Sequoia and later:** open **System Settings › Privacy & Security**, scroll to *Security*, click
+     **Open Anyway** next to NETORA, confirm with your password, then click **Open**.
+   * **macOS 13–14:** right-click NETORA.app in Applications → **Open** → **Open**.
+   * **Any version, from Terminal:**
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/NETORA.app
+     ```
+   This is needed only once. A copy you built yourself on this Mac is not quarantined and opens normally.
 3. NETORA appears in the menu bar (no Dock icon). The dashboard opens once on first launch.
 4. Optional permissions (asked only when needed — see *Permissions*):
    **Notifications** for alerts and reports, **Location Services** only to read the Wi‑Fi name.
@@ -164,7 +168,7 @@ this Mac's real counters.
 
 ## Troubleshooting
 
-* **“NETORA can't be opened because Apple cannot check it”** — see Install step 2 (ad-hoc signature).
+* **“NETORA can't be opened because Apple cannot check it”** — see Install step 2 (*Open Anyway* in Privacy & Security on macOS 15+).
 * **Wi‑Fi shows “name hidden”** — Settings › Privacy › *Allow Wi‑Fi name access*, then enable NETORA in
   System Settings › Privacy & Security › Location Services.
 * **No notifications** — System Settings › Notifications › NETORA. Running the bare binary (not the `.app`) disables them.

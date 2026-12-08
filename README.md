@@ -6,7 +6,7 @@ Built for people on limited monthly data packages.
 
 Swift · SwiftUI · AppKit · Swift Charts · SQLite · macOS 13+ · Apple Silicon & Intel · no Electron, no web views.
 
-**[Download the latest DMG](https://github.com/ASHENDRA2004/NETORA-APP/releases/latest)** · [Changelog](CHANGELOG.md) · [Releasing](docs/RELEASING.md)
+**[Download the latest DMG](https://github.com/ASHENDRA2004/NETORA-APP/releases/latest)** · [Changelog](CHANGELOG.md) · [Releasing](docs/RELEASING.md) · [MIT License](LICENSE)
 
 ---
 
@@ -198,3 +198,7 @@ rendering (before this, a closed dashboard kept re-rendering and held menu-bar-o
 same treatment but was not measured separately). The `nettop` snapshot runs as
 a separate process and is not included in NETORA's own figure. Your numbers will vary; check Activity Monitor.
 A longer interval (Settings › Monitoring) reduces energy use further. The Intel (x86_64) slice compiles and links but was not run here.
+
+## License
+
+NETORA is released under the [MIT License](LICENSE).

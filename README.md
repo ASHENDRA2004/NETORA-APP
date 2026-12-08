@@ -6,11 +6,14 @@ Built for people on limited monthly data packages.
 
 Swift · SwiftUI · AppKit · Swift Charts · SQLite · macOS 13+ · Apple Silicon & Intel · no Electron, no web views.
 
+**[Download the latest DMG](https://github.com/ASHENDRA2004/NETORA-APP/releases/latest)** · [Changelog](CHANGELOG.md) · [Releasing](docs/RELEASING.md)
+
 ---
 
 ## Install
 
-1. Open `build/NETORA.dmg` and drag **NETORA** to **Applications** (or copy `build/NETORA.app` there).
+1. Download **NETORA-1.0.0.dmg** from the [latest release](https://github.com/ASHENDRA2004/NETORA-APP/releases/latest)
+   (or build it yourself, see *Build from source*), open it and drag **NETORA** to **Applications**.
 2. First launch: the app is signed **ad-hoc** (no Apple Developer ID), so Gatekeeper will block a plain double-click
    on a downloaded copy. Right-click NETORA.app → **Open** → **Open**, or run:
    ```bash

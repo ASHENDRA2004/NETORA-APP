@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to NETORA. Versions follow [Semantic Versioning](https://semver.org).
+
+## [1.0.0] — 2026-12-09
+
+First public release.
+
+### Added
+- Menu bar status item with five display modes (icon, speeds, today's usage, remaining allowance, speed + total)
+  and a connection-type icon.
+- Popover with today's totals, live graph, 7-day chart, top apps and remaining allowance.
+- Dashboard: Overview, Live Monitor, Applications, Networks, Reports, Data Plans and Settings.
+- Interface byte counters read via `sysctl`, with reset/overflow handling, VPN and loopback exclusion,
+  sleep/wake gaps and crash-safe checkpoints.
+- Per-application usage from `/usr/bin/nettop`, with PID-reuse handling, helper grouping and an explicit
+  *Unattributed* row.
+- Local SQLite history in 15-minute buckets, per-network totals, retention and delete-all.
+- Data plans with billing cycles, daily limits, off-peak windows and forecasts.
+- Alerts at 50/75/90/100 % and per-plan thresholds, daily limit, unusual usage and background downloads,
+  each sent once per cycle.
+- Weekly, monthly, daily and custom reports with PDF, CSV and JSON export.
+- Universal (Apple Silicon + Intel) app bundle and DMG built by `scripts/build_app.sh --dmg`.
+- 61 automated tests (`scripts/test.sh`).
+
+### Performance
+- Dashboard and popover views are released when closed, so the menu bar alone uses about 1 % CPU
+  (measured on Apple Silicon; see README).
+
+### Known limitations
+- Signed ad-hoc, not notarized: the first launch of a downloaded copy needs right-click → Open
+  (see README › Install).
+- The Intel slice compiles and links but has not been run on an Intel Mac.
+
+[1.0.0]: https://github.com/ASHENDRA2004/NETORA-APP/releases/tag/v1.0.0

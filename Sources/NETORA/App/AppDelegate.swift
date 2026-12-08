@@ -151,6 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
+    }
+
+    /// The popover's SwiftUI tree is built when it opens and released when it closes. A hosting
+    /// controller kept alive while hidden still observes `AppModel` and re-renders on every sample,
+    /// which is pure wasted CPU for a menu bar app that sits idle most of the time.
+    private func makePopoverContent() -> NSViewController {
         let root = PopoverView(
             openDashboard: { [weak self] in self?.popover.performClose(nil); self?.openDashboard(page: .overview) },
             openSettings: { [weak self] in self?.popover.performClose(nil); self?.openDashboard(page: .settings) },
@@ -159,7 +165,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             .environmentObject(settings)
         let host = NSHostingController(rootView: root)
         host.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = host
+        return host
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
     }
 
     private func togglePopover() {
@@ -168,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             popover.performClose(nil)
         } else {
             model.refresh()
+            if popover.contentViewController == nil { popover.contentViewController = makePopoverContent() }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
@@ -206,8 +217,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === dashboardWindow else { return }
+        guard let window = notification.object as? NSWindow, window === dashboardWindow else { return }
         NSApp.setActivationPolicy(.accessory)
+        // Tear the dashboard down instead of hiding it: a closed-but-retained hosting controller keeps
+        // re-rendering charts on every sample. The frame is restored from its autosave name next time.
+        window.saveFrame(usingName: "NETORADashboard")
+        DispatchQueue.main.async { [weak self] in
+            window.contentViewController = nil
+            window.delegate = nil
+            if self?.dashboardWindow === window { self?.dashboardWindow = nil }
+        }
     }
 
     private func applyAppearance() {

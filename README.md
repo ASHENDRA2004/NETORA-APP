@@ -182,7 +182,16 @@ NETORA does not block or throttle apps (that requires a Network Extension) and n
 
 ## Measured performance (this build, Apple Silicon, 2 s interval)
 
-Measured with `top` on the development Mac: ~70 MB resident memory and roughly 4–7 % of one core while the dashboard
-window was open with the live chart redrawing. With only the menu bar item active the cost is lower (one sysctl and one
-~20 ms `nettop` snapshot per interval); measure on your own Mac with Activity Monitor. A longer interval
-(Settings › Monitoring) reduces energy use further. The Intel (x86_64) slice compiles and links but was not run here.
+Measured from the process's CPU-time delta over 20–60 s windows on the development Mac:
+
+| State | CPU (one core) | Resident memory |
+|---|---|---|
+| Menu bar only, just launched | ~1.1 % | ~26 MB |
+| Dashboard open (Overview, live chart) | ~3–8 % | ~50–70 MB |
+| Menu bar only, after the dashboard was opened and closed | ~1.3 % | ~32 MB |
+
+The dashboard and popover views are created when shown and released when closed, so closed views stop
+rendering (before this, a closed dashboard kept re-rendering and held menu-bar-only use at ~4 %; the popover gets the
+same treatment but was not measured separately). The `nettop` snapshot runs as
+a separate process and is not included in NETORA's own figure. Your numbers will vary; check Activity Monitor.
+A longer interval (Settings › Monitoring) reduces energy use further. The Intel (x86_64) slice compiles and links but was not run here.

@@ -170,6 +170,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func popoverDidClose(_ notification: Notification) {
         popover.contentViewController = nil
+        trimMemory()
+    }
+
+    /// After a window or the popover goes away, most of the memory its views used is free but still held by the
+    /// allocator. Hand it back to macOS so NETORA's footprint drops back to its menu-bar-only size.
+    private func trimMemory() {
+        model.store.releaseMemory()
+        // SwiftUI frees some of a closed window's objects a few seconds later, so release twice.
+        for delay in [2.0, 12.0] {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }
+        }
     }
 
     private func togglePopover() {
@@ -226,6 +239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             window.contentViewController = nil
             window.delegate = nil
             if self?.dashboardWindow === window { self?.dashboardWindow = nil }
+            AppIconCache.removeAll()
+            self?.trimMemory()
         }
     }
 

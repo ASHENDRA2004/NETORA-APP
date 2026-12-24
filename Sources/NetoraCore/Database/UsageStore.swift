@@ -84,6 +84,11 @@ public final class UsageStore: @unchecked Sendable {
         try migrate()
     }
 
+    /// Returns cached pages to the system. Call when the UI closes and the app goes back to idling in the menu bar.
+    public func releaseMemory() {
+        queue.async { [db] in db.releaseMemory() }
+    }
+
     public static func defaultURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("NETORA", isDirectory: true).appendingPathComponent("netora.sqlite")

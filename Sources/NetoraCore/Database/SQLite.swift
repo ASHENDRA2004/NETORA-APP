@@ -31,7 +31,12 @@ public final class SQLiteDatabase {
         }
         try execute("PRAGMA synchronous = NORMAL")
         try execute("PRAGMA foreign_keys = ON")
+        // NETORA's queries touch a few hundred rows at most; a 512 KB page cache (default is 2 MB) is plenty.
+        try execute("PRAGMA cache_size = -512")
     }
+
+    /// Frees SQLite's page cache and other unused memory held by this connection.
+    public func releaseMemory() { sqlite3_db_release_memory(handle) }
 
     deinit { sqlite3_close_v2(handle) }
 

@@ -2,6 +2,17 @@
 
 All notable changes to NETORA. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.0.1] — 2026-12-25
+
+### Changed
+- New app icon, "Twin Arrows": a teal download arrow and a violet upload arrow, matching the app's chart colours.
+- Lower memory use: app icons are cached as small 64 px thumbnails (instead of every resolution up to 1024 px) and
+  cleared when the dashboard closes, SQLite's page cache is 512 KB instead of 2 MB, and unused memory is handed back
+  to macOS when the dashboard or popover closes.
+
+### Fixed
+- `scripts/test.sh` works with newer Command Line Tools, which keep the Swift Testing macro plugin in a sub-folder.
+
 ## [1.0.0] — 2026-12-09
 
 First public release.

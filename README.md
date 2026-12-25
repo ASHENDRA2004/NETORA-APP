@@ -12,7 +12,7 @@ Swift · SwiftUI · AppKit · Swift Charts · SQLite · macOS 13+ · Apple Silic
 
 ## Install
 
-1. Download **NETORA-1.0.0.dmg** from the [latest release](https://github.com/ASHENDRA2004/NETORA-APP/releases/latest)
+1. Download **NETORA-<version>.dmg** from the [latest release](https://github.com/ASHENDRA2004/NETORA-APP/releases/latest)
    (or build it yourself, see *Build from source*), open it and drag **NETORA** to **Applications**.
 2. First launch: the app is signed **ad-hoc** (no Apple Developer ID), so macOS blocks a downloaded copy the first
    time with a message that it can't verify NETORA. Click **Done**, then:

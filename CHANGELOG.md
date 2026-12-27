@@ -2,6 +2,14 @@
 
 All notable changes to NETORA. Versions follow [Semantic Versioning](https://semver.org).
 
+## [1.0.2] — 2026-12-27
+
+### Changed
+- macOS background services now have readable names, such as "Push Notifications (apsd)" or
+  "Continuity & Handoff (rapportd)", for about 40 common services. Existing history shows the new names too.
+- Apps without their own icon (including command-line tools packaged as an app) get a clean app-style icon instead of a blank or generic "exec" icon:
+  a grey gear for macOS services, a dark terminal for command-line tools.
+
 ## [1.0.1] — 2026-12-25
 
 ### Changed

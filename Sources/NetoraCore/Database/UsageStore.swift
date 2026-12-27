@@ -282,7 +282,8 @@ public final class UsageStore: @unchecked Sendable {
                 """
             if let limit { sql += " LIMIT \(limit)" }
             return (try? db.prepare(sql).map([TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))]) {
-                AppUsage(app: AppIdentity(id: $0.string(0), displayName: $0.string(1), bundlePath: $0.optString(2), isSystem: $0.int(3) != 0),
+                AppUsage(app: AppIdentity(id: $0.string(0), displayName: $0.string(1), bundlePath: $0.optString(2), isSystem: $0.int(3) != 0)
+                            .withFriendlyName(),
                          rxBytes: $0.uint(4), txBytes: $0.uint(5))
             }) ?? []
         }

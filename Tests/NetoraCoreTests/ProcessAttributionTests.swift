@@ -70,10 +70,22 @@ struct ProcessAttributionTests {
     @Test func systemDaemonsAndFallbacks() {
         let d = AppIdentity.resolve(executablePath: "/usr/libexec/nsurlsessiond", processName: "nsurlsessiond")
         #expect(d.isSystem)
-        #expect(d.displayName == "nsurlsessiond")
+        #expect(d.displayName == "Background Downloads (nsurlsessiond)")
         let su = AppIdentity.resolve(executablePath: "/System/Library/CoreServices/Software Update.app/Contents/MacOS/x", processName: "x")
         #expect(su.isSystem && su.displayName == "Software Update")
         let gone = AppIdentity.resolve(executablePath: nil, processName: "shortlived")
         #expect(gone.id == "name:shortlived")
+        #expect(gone.displayName == "shortlived")
+    }
+
+    @Test func friendlyNamesForMacOSServices() {
+        #expect(AppIdentity.resolve(executablePath: "/usr/libexec/apsd", processName: "apsd").displayName == "Push Notifications (apsd)")
+        #expect(AppIdentity.resolve(executablePath: nil, processName: "rapportd").displayName == "Continuity & Handoff (rapportd)")
+        // Unknown tools and real apps keep their own names.
+        #expect(AppIdentity.resolve(executablePath: "/opt/homebrew/bin/curl", processName: "curl").displayName == "curl")
+        #expect(AppIdentity.resolve(executablePath: "/Applications/WhatsApp.app/Contents/MacOS/WhatsApp", processName: "WhatsApp").displayName == "WhatsApp")
+        // Rows stored before names existed get them when read back.
+        let stored = AppIdentity(id: "proc:/usr/libexec/helpd", displayName: "helpd", bundlePath: nil, isSystem: true)
+        #expect(stored.withFriendlyName().displayName == "macOS Help (helpd)")
     }
 }

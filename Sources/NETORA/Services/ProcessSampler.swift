@@ -85,18 +85,53 @@ enum AppIconCache {
     static func icon(for app: AppIdentity) -> NSImage {
         if let hit = cache[app.id] { return hit }
         let image: NSImage
-        if let path = app.bundlePath, FileManager.default.fileExists(atPath: path) {
+        if let path = app.bundlePath, FileManager.default.fileExists(atPath: path), hasOwnIcon(bundlePath: path) {
             image = thumbnail(NSWorkspace.shared.icon(forFile: path))
         } else if app.id == AppIdentity.unattributed.id {
-            image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: nil) ?? NSImage()
-        } else if app.id.hasPrefix("proc:"), FileManager.default.fileExists(atPath: String(app.id.dropFirst(5))) {
-            image = thumbnail(NSWorkspace.shared.icon(forFile: String(app.id.dropFirst(5))))
+            image = tile(symbol: "questionmark", top: 0x9CA3AF, bottom: 0x6B7280)
+        } else if app.isSystem {
+            // macOS background services have no icon of their own (macOS would show a generic "exec" file icon).
+            image = tile(symbol: "gearshape.fill", top: 0x8E9AAF, bottom: 0x4B5563)
         } else {
-            image = NSImage(systemSymbolName: "gearshape.2", accessibilityDescription: nil) ?? NSImage()
+            // Command-line tools and other plain executables.
+            image = tile(symbol: "terminal.fill", top: 0x3F3F46, bottom: 0x18181B)
         }
         image.size = NSSize(width: 32, height: 32)
         if cache.count >= maxEntries { cache.removeAll() }
         cache[app.id] = image
+        return image
+    }
+
+    /// Some bundles (command-line tools packaged as .app, helpers) declare no icon, and macOS would draw a blank one.
+    private static func hasOwnIcon(bundlePath: String) -> Bool {
+        guard let info = Bundle(path: bundlePath)?.infoDictionary else { return true }
+        return info["CFBundleIconFile"] != nil || info["CFBundleIconName"] != nil || info["CFBundleIcons"] != nil
+    }
+
+    /// A small app-style icon: rounded square with a gradient and a white SF Symbol, 64 × 64 px for Retina.
+    private static func tile(symbol: String, top: UInt32, bottom: UInt32) -> NSImage {
+        func color(_ hex: UInt32) -> NSColor {
+            NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1)
+        }
+        let points = NSSize(width: 32, height: 32)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return NSImage() }
+        rep.size = points
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        // Same proportions as a macOS app icon: ~80 % of the canvas, corner radius ~22 % of the tile.
+        let rect = NSRect(x: 3, y: 3, width: 26, height: 26)
+        NSGradient(colors: [color(top), color(bottom)])?.draw(in: NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6), angle: -90)
+        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
+        if let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+            let s = glyph.size
+            glyph.draw(in: NSRect(x: rect.midX - s.width / 2, y: rect.midY - s.height / 2, width: s.width, height: s.height))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: points)
+        image.addRepresentation(rep)
         return image
     }
 

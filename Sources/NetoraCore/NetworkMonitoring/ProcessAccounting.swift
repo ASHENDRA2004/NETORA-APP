@@ -136,10 +136,10 @@ public struct AppIdentity: Hashable, Codable, Sendable {
             let system = path.hasPrefix("/System/") || path.hasPrefix("/usr/") || path.hasPrefix("/sbin/") || path.hasPrefix("/bin/")
                 || path.hasPrefix("/Library/Apple/")
             let exe = components.last ?? processName
-            return AppIdentity(id: "proc:" + path, displayName: exe, bundlePath: nil, isSystem: system)
+            return AppIdentity(id: "proc:" + path, displayName: exe, bundlePath: nil, isSystem: system).withFriendlyName()
         }
         // Path unavailable (process already exited or not readable): fall back to the nettop name.
-        return AppIdentity(id: "name:" + processName, displayName: processName, bundlePath: nil, isSystem: false)
+        return AppIdentity(id: "name:" + processName, displayName: processName, bundlePath: nil, isSystem: false).withFriendlyName()
     }
 
     /// Pseudo-application for traffic measured on interfaces but not attributable to a process.

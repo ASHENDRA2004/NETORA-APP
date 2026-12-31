@@ -42,12 +42,12 @@ public enum AlertEngine {
 
     /// Returns at most one allowance alert: the highest threshold crossed that has not been sent.
     /// Lower thresholds that were skipped over (e.g. a large download jumping 40 % → 95 %) are not sent afterwards.
-    public static func allowance(status: PlanStatus, thresholds: [Int], wasSent: (String) -> Bool) -> AlertCandidate? {
+    public static func allowance(status: PlanStatus, thresholds: [Int], wasSent: (String) throws -> Bool) rethrows -> AlertCandidate? {
         let pct = status.fractionUsed * 100
         let crossed = thresholds.sorted().filter { Double($0) <= pct }
         guard let highest = crossed.last else { return nil }
         let cycleID = Int(status.cycle.start.timeIntervalSince1970)
-        let higherOrEqualSent = thresholds.filter { $0 >= highest }.contains { wasSent("plan.\(status.plan.id).\(cycleID).\($0)") }
+        let higherOrEqualSent = try thresholds.filter { $0 >= highest }.contains { try wasSent("plan.\(status.plan.id).\(cycleID).\($0)") }
         if higherOrEqualSent { return nil }
         let key = "plan.\(status.plan.id).\(cycleID).\(highest)"
         let title = highest >= 100 ? "\(status.plan.name): allowance used up" : "\(status.plan.name): \(highest)% of allowance used"

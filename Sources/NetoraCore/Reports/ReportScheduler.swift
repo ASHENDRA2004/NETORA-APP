@@ -38,7 +38,7 @@ public enum ReportScheduler {
     /// Completed weeks whose report is due (scheduled time passed) and not yet generated.
     /// Catches up on reports missed while the Mac was asleep or NETORA was closed (max `limit`).
     public static func dueWeeks(now: Date, schedule: ReportSchedule, calendar: Calendar, trackingSince: Date,
-                                isGenerated: (String) -> Bool, limit: Int = 8) -> [DateInterval] {
+                                isGenerated: (String) throws -> Bool, limit: Int = 8) rethrows -> [DateInterval] {
         guard schedule.weeklyEnabled else { return [] }
         var result: [DateInterval] = []
         var week = calendar.weekInterval(containing: now)
@@ -47,7 +47,7 @@ public enum ReportScheduler {
             if week.end <= trackingSince { break }
             let due = nextOccurrence(onOrAfter: week.end, schedule: schedule, calendar: calendar)
             guard due <= now else { continue }
-            if !isGenerated(ReportBuilder.weeklyID(start: week.start, calendar: calendar)) { result.append(week) }
+            if try !isGenerated(ReportBuilder.weeklyID(start: week.start, calendar: calendar)) { result.append(week) }
             if result.count >= limit { break }
         }
         return result.reversed()
@@ -55,7 +55,7 @@ public enum ReportScheduler {
 
     /// Completed months whose report is due (first day of the next month at the scheduled time).
     public static func dueMonths(now: Date, schedule: ReportSchedule, calendar: Calendar, trackingSince: Date,
-                                 isGenerated: (String) -> Bool, limit: Int = 3) -> [DateInterval] {
+                                 isGenerated: (String) throws -> Bool, limit: Int = 3) rethrows -> [DateInterval] {
         guard schedule.monthlyEnabled else { return [] }
         var result: [DateInterval] = []
         var month = calendar.monthInterval(containing: now)
@@ -64,7 +64,7 @@ public enum ReportScheduler {
             if month.end <= trackingSince { break }
             let due = calendar.date(bySettingHour: schedule.hour, minute: schedule.minute, second: 0, of: month.end) ?? month.end
             guard due <= now else { continue }
-            if !isGenerated(ReportBuilder.monthlyID(start: month.start, calendar: calendar)) { result.append(month) }
+            if try !isGenerated(ReportBuilder.monthlyID(start: month.start, calendar: calendar)) { result.append(month) }
             if result.count >= limit { break }
         }
         return result.reversed()

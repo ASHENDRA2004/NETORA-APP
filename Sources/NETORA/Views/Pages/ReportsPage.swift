@@ -45,42 +45,47 @@ final class ReportsViewModel: ObservableObject {
             return
         }
         Task.detached(priority: .userInitiated) {
-            var list: [Entry] = []
-            if mode == .weekly {
-                let current = cal.weekInterval(containing: now)
-                list.append(Entry(id: "live-week", title: "This week (so far)", subtitle: Fmt.range(current), interval: current, stored: false))
-                for r in store.reports(kind: ReportKind.weekly.rawValue) {
-                    let i = DateInterval(start: r.periodStart, end: r.periodEnd)
-                    list.append(Entry(id: r.id, title: "Week of " + Fmt.date.string(from: r.periodStart), subtitle: Fmt.range(i), interval: i, stored: true))
-                }
-                let prev = cal.weekInterval(containing: current.start.addingTimeInterval(-1))
-                if !list.contains(where: { $0.id == ReportBuilder.weeklyID(start: prev.start, calendar: cal) }) {
-                    list.insert(Entry(id: "live-prevweek", title: "Last week", subtitle: Fmt.range(prev) + " · not yet generated", interval: prev, stored: false), at: 1)
-                }
-            } else {
-                let current = cal.monthInterval(containing: now)
-                list.append(Entry(id: "live-month", title: Fmt.month.string(from: now) + " (so far)", subtitle: "In progress", interval: current, stored: false))
-                for r in store.reports(kind: ReportKind.monthly.rawValue) {
-                    list.append(Entry(id: r.id, title: Fmt.month.string(from: r.periodStart), subtitle: "Generated " + Fmt.date.string(from: r.generatedAt),
-                                      interval: DateInterval(start: r.periodStart, end: r.periodEnd), stored: true))
-                }
-                let prev = cal.monthInterval(containing: current.start.addingTimeInterval(-1))
-                if !list.contains(where: { $0.id == ReportBuilder.monthlyID(start: prev.start, calendar: cal) }) {
-                    list.insert(Entry(id: "live-prevmonth", title: Fmt.month.string(from: prev.start), subtitle: "Not yet generated", interval: prev, stored: false), at: 1)
-                }
-            }
-            let result = list
-            await MainActor.run {
-                self.entries = result
-                let pending = model.pendingReportID
-                if let pending, result.contains(where: { $0.id == pending }) {
-                    self.selectedID = pending
-                    model.pendingReportID = nil
-                } else if self.selectedID == nil || !result.contains(where: { $0.id == self.selectedID }) {
-                    self.selectedID = result.first?.id
+            do {
+                var list: [Entry] = []
+                if mode == .weekly {
+                    let current = cal.weekInterval(containing: now)
+                    list.append(Entry(id: "live-week", title: "This week (so far)", subtitle: Fmt.range(current), interval: current, stored: false))
+                    for r in try store.reports(kind: ReportKind.weekly.rawValue) {
+                        let i = DateInterval(start: r.periodStart, end: r.periodEnd)
+                        list.append(Entry(id: r.id, title: "Week of " + Fmt.date.string(from: r.periodStart), subtitle: Fmt.range(i), interval: i, stored: true))
+                    }
+                    let prev = cal.weekInterval(containing: current.start.addingTimeInterval(-1))
+                    if !list.contains(where: { $0.id == ReportBuilder.weeklyID(start: prev.start, calendar: cal) }) {
+                        list.insert(Entry(id: "live-prevweek", title: "Last week", subtitle: Fmt.range(prev) + " · not yet generated", interval: prev, stored: false), at: 1)
+                    }
                 } else {
-                    self.loadSelected()
+                    let current = cal.monthInterval(containing: now)
+                    list.append(Entry(id: "live-month", title: Fmt.month.string(from: now) + " (so far)", subtitle: "In progress", interval: current, stored: false))
+                    for r in try store.reports(kind: ReportKind.monthly.rawValue) {
+                        list.append(Entry(id: r.id, title: Fmt.month.string(from: r.periodStart), subtitle: "Generated " + Fmt.date.string(from: r.generatedAt),
+                                          interval: DateInterval(start: r.periodStart, end: r.periodEnd), stored: true))
+                    }
+                    let prev = cal.monthInterval(containing: current.start.addingTimeInterval(-1))
+                    if !list.contains(where: { $0.id == ReportBuilder.monthlyID(start: prev.start, calendar: cal) }) {
+                        list.insert(Entry(id: "live-prevmonth", title: Fmt.month.string(from: prev.start), subtitle: "Not yet generated", interval: prev, stored: false), at: 1)
+                    }
                 }
+                let result = list
+                await MainActor.run {
+                    self.entries = result
+                    let pending = model.pendingReportID
+                    if let pending, result.contains(where: { $0.id == pending }) {
+                        self.selectedID = pending
+                        model.pendingReportID = nil
+                    } else if self.selectedID == nil || !result.contains(where: { $0.id == self.selectedID }) {
+                        self.selectedID = result.first?.id
+                    } else {
+                        self.loadSelected()
+                    }
+                }
+            } catch {
+                // Keep the list that was last read successfully.
+                StoreLog.failed("Loading the list of reports", error)
             }
         }
     }
@@ -96,52 +101,58 @@ final class ReportsViewModel: ObservableObject {
         let custom = DateInterval(start: cal.startOfDay(for: customStart), end: cal.dayInterval(containing: max(customEnd, customStart)).end)
         loading = true
         Task.detached(priority: .userInitiated) {
-            let builder = ReportBuilder(store: store, calendar: cal)
-            var display: ReportDisplay?
-            var weekly: WeeklyReport?
-            var monthly: MonthlyReport?
-            switch mode {
-            case .weekly:
-                if let entry {
-                    if entry.stored, let r = store.reports().first(where: { $0.id == entry.id }),
-                       let w = try? ReportExporter.decoder().decode(WeeklyReport.self, from: r.json) {
-                        weekly = w
-                    } else {
-                        weekly = builder.weekly(for: entry.interval, now: now)
+            do {
+                let builder = ReportBuilder(store: store, calendar: cal)
+                var display: ReportDisplay?
+                var weekly: WeeklyReport?
+                var monthly: MonthlyReport?
+                switch mode {
+                case .weekly:
+                    if let entry {
+                        if entry.stored, let r = try store.reports().first(where: { $0.id == entry.id }),
+                           let w = try? ReportExporter.decoder().decode(WeeklyReport.self, from: r.json) {
+                            weekly = w
+                        } else {
+                            weekly = try builder.weekly(for: entry.interval, now: now)
+                        }
+                        display = ReportDisplay(weekly: weekly!, title: "Weekly Report")
                     }
-                    display = ReportDisplay(weekly: weekly!, title: "Weekly Report")
-                }
-            case .monthly:
-                if let entry {
-                    if entry.stored, let r = store.reports().first(where: { $0.id == entry.id }),
-                       let m = try? ReportExporter.decoder().decode(MonthlyReport.self, from: r.json) {
-                        monthly = m
-                    } else {
-                        monthly = builder.monthly(for: entry.interval, now: now)
+                case .monthly:
+                    if let entry {
+                        if entry.stored, let r = try store.reports().first(where: { $0.id == entry.id }),
+                           let m = try? ReportExporter.decoder().decode(MonthlyReport.self, from: r.json) {
+                            monthly = m
+                        } else {
+                            monthly = try builder.monthly(for: entry.interval, now: now)
+                        }
+                        display = ReportDisplay(monthly: monthly!, title: "Monthly Report")
                     }
-                    display = ReportDisplay(monthly: monthly!, title: "Monthly Report")
+                case .daily:
+                    let interval = cal.dayInterval(containing: day)
+                    let r = try builder.weekly(for: interval, now: now, id: "daily-" + Fmt.date.string(from: day))
+                    weekly = r
+                    var d = ReportDisplay(weekly: r, title: "Daily Report", previousLabel: "previous day")
+                    d.hourly = Aggregator.hourly(rows: try store.bucketRows(in: interval), calendar: cal)
+                    d.highestDay = nil
+                    d.lowestDay = nil
+                    d.trend = nil
+                    display = d
+                case .custom:
+                    let r = try builder.weekly(for: custom, now: now, id: "custom-" + Fmt.date.string(from: custom.start))
+                    weekly = r
+                    display = ReportDisplay(weekly: r, title: "Usage Report", previousLabel: "previous \(cal.dayStarts(in: custom).count) days")
                 }
-            case .daily:
-                let interval = cal.dayInterval(containing: day)
-                let r = builder.weekly(for: interval, now: now, id: "daily-" + Fmt.date.string(from: day))
-                weekly = r
-                var d = ReportDisplay(weekly: r, title: "Daily Report", previousLabel: "previous day")
-                d.hourly = Aggregator.hourly(rows: store.bucketRows(in: interval), calendar: cal)
-                d.highestDay = nil
-                d.lowestDay = nil
-                d.trend = nil
-                display = d
-            case .custom:
-                let r = builder.weekly(for: custom, now: now, id: "custom-" + Fmt.date.string(from: custom.start))
-                weekly = r
-                display = ReportDisplay(weekly: r, title: "Usage Report", previousLabel: "previous \(cal.dayStarts(in: custom).count) days")
-            }
-            let (d, w, m) = (display, weekly, monthly)
-            await MainActor.run {
-                self.display = d
-                self.weekly = w
-                self.monthly = m
-                self.loading = false
+                let (d, w, m) = (display, weekly, monthly)
+                await MainActor.run {
+                    self.display = d
+                    self.weekly = w
+                    self.monthly = m
+                    self.loading = false
+                }
+            } catch {
+                // Keep the report that was last shown rather than an empty one.
+                StoreLog.failed("Loading the report", error)
+                await MainActor.run { self.loading = false }
             }
         }
     }

@@ -26,17 +26,22 @@ final class NetworksViewModel: ObservableObject {
             let today = cal.dayInterval(containing: now)
             let week = cal.weekInterval(containing: now)
             let month = cal.monthInterval(containing: now)
-            let stats = store.networks().map { p in
-                NetworkStats(profile: p,
-                             today: store.totals(in: today, networkIDs: [p.id]),
-                             week: store.totals(in: week, networkIDs: [p.id]),
-                             month: store.totals(in: month, networkIDs: [p.id]))
-            }
-            let unattributed = store.totals(in: month, networkIDs: [NetworkProfile.unattributedID])
-            await MainActor.run {
-                self.stats = stats
-                self.unattributedMonth = unattributed
-                if self.selectedID == nil { self.selectedID = stats.first?.id }
+            do {
+                let stats = try store.networks().map { p in
+                    NetworkStats(profile: p,
+                                 today: try store.totals(in: today, networkIDs: [p.id]),
+                                 week: try store.totals(in: week, networkIDs: [p.id]),
+                                 month: try store.totals(in: month, networkIDs: [p.id]))
+                }
+                let unattributed = try store.totals(in: month, networkIDs: [NetworkProfile.unattributedID])
+                await MainActor.run {
+                    self.stats = stats
+                    self.unattributedMonth = unattributed
+                    if self.selectedID == nil { self.selectedID = stats.first?.id }
+                }
+            } catch {
+                // Keep the figures that were last read successfully.
+                StoreLog.failed("Loading your networks", error)
             }
         }
     }
@@ -47,8 +52,12 @@ final class NetworksViewModel: ObservableObject {
         let cal = model.calendar
         Task.detached(priority: .userInitiated) {
             let range = UsagePeriod.last30Days.interval(now: Date(), calendar: cal)
-            let days = store.daily(in: range, calendar: cal, networkIDs: [id])
-            await MainActor.run { self.detailDays = days }
+            do {
+                let days = try store.daily(in: range, calendar: cal, networkIDs: [id])
+                await MainActor.run { self.detailDays = days }
+            } catch {
+                StoreLog.failed("Loading the network's usage history", error)
+            }
         }
     }
 }
@@ -59,6 +68,9 @@ struct NetworksPage: View {
     @StateObject private var vm = NetworksViewModel()
     @State private var renaming: NetworkProfile?
     @State private var newName = ""
+    @State private var removing: NetworkProfile?
+    @State private var forgetting: NetworkProfile?
+    @State private var forgetError: String?
 
     var body: some View {
         PageScroll {
@@ -120,6 +132,23 @@ struct NetworksPage: View {
             }
             .padding(20)
         }
+        .confirmationDialog("Remove “\(removing?.displayName ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            presenting: removing) { p in
+            Button("Remove profile") { model.deleteNetworkProfile(p.id) }
+        } message: { _ in
+            Text("This removes the network from this list. Its usage history stays in your totals, reports and data plans, and that history still includes the network’s name. To remove the name from history too, use “Forget network name…” instead.")
+        }
+        .confirmationDialog("Forget the name “\(forgetting?.displayName ?? "")”?", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
+                            presenting: forgetting) { p in
+            Button("Forget network name", role: .destructive) { forgetError = model.forgetNetworkName(p.id) }
+        } message: { _ in
+            Text("NETORA removes this network’s name from its usage history, data plans and saved reports. The usage itself is kept and shown as “Forgotten network”, and data plans keep counting it. This cannot be undone. Files you exported earlier are not changed.")
+        }
+        .alert("Couldn’t forget the network name", isPresented: Binding(get: { forgetError != nil }, set: { if !$0 { forgetError = nil } })) {
+            Button("OK") { forgetError = nil }
+        } message: {
+            Text(forgetError ?? "")
+        }
     }
 
     private func networkCard(_ s: NetworkStats) -> some View {
@@ -133,7 +162,10 @@ struct NetworksPage: View {
                     Spacer()
                     Menu {
                         Button("Rename…") { newName = s.profile.displayName; renaming = s.profile }
-                        Button("Remove profile") { model.deleteNetworkProfile(s.profile.id) }
+                        Button("Remove profile…") { removing = s.profile }
+                        if !NetworkProfile.isForgotten(s.profile.id) {
+                            Button("Forget network name…") { forgetting = s.profile }
+                        }
                     } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton).frame(width: 24)
                 }

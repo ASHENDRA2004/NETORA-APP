@@ -44,18 +44,31 @@ final class ApplicationsViewModel: ObservableObject {
         let store = model.store
         let cal = model.calendar
         let custom = DateInterval(start: cal.startOfDay(for: customStart), end: cal.dayInterval(containing: max(customEnd, customStart)).end)
-        let period = option.period(sessionStart: model.sessionStart, firstRecord: store.earliestRecord(), custom: custom)
+        let firstRecord: Date?
+        do {
+            firstRecord = try store.earliestRecord()
+        } catch {
+            StoreLog.failed("Loading app usage", error)
+            return
+        }
+        let period = option.period(sessionStart: model.sessionStart, firstRecord: firstRecord, custom: custom)
         let interval = period.interval(now: Date(), calendar: cal)
         loading = true
         Task.detached(priority: .userInitiated) {
-            let apps = store.appTotals(in: interval)
-            let totals = store.totals(in: interval)
-            await MainActor.run {
-                self.interval = interval
-                self.apps = apps
-                self.interfaceTotal = totals
-                self.loading = false
-                if let s = self.selected { self.selected = apps.first { $0.id == s.id } }
+            do {
+                let apps = try store.appTotals(in: interval)
+                let totals = try store.totals(in: interval)
+                await MainActor.run {
+                    self.interval = interval
+                    self.apps = apps
+                    self.interfaceTotal = totals
+                    self.loading = false
+                    if let s = self.selected { self.selected = apps.first { $0.id == s.id } }
+                }
+            } catch {
+                // Keep the list that was last read successfully.
+                StoreLog.failed("Loading app usage", error)
+                await MainActor.run { self.loading = false }
             }
         }
     }
@@ -67,9 +80,13 @@ final class ApplicationsViewModel: ObservableObject {
         var range = interval
         if cal.dayStarts(in: range).count < 7 { range = UsagePeriod.last7Days.interval(now: Date(), calendar: cal) }
         Task.detached(priority: .userInitiated) {
-            let rows = store.appRows(appID: app.app.id, in: range)
-            let days = Aggregator.daily(rows: rows, coverage: [:], interval: range, calendar: cal)
-            await MainActor.run { self.history = days }
+            do {
+                let rows = try store.appRows(appID: app.app.id, in: range)
+                let days = Aggregator.daily(rows: rows, coverage: [:], interval: range, calendar: cal)
+                await MainActor.run { self.history = days }
+            } catch {
+                StoreLog.failed("Loading the app's usage history", error)
+            }
         }
     }
 }

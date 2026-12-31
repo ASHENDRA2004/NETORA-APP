@@ -37,10 +37,26 @@ public struct NetworkProfile: Identifiable, Codable, Hashable, Sendable {
     public var displayName: String { customName?.isEmpty == false ? customName! : name }
 
     public static let unattributedID = "unattributed"
-    public static let unknownWiFiID = "wifi:unknown"
 
+    /// Wi‑Fi whose name macOS did not reveal. Its own namespace (no `wifi:` prefix), so it can never equal the ID of a
+    /// real network, whatever that network is called.
+    public static let hiddenWiFiID = "wifi-hidden"
+
+    /// History recorded before schema version 2 under `wifi:unknown`, which then meant *either* hidden Wi‑Fi *or* a
+    /// network really named “unknown”. The two cannot be told apart afterwards, so they keep this separate ID.
+    public static let legacyUnknownWiFiID = "wifi-legacy:unknown"
+    public static let legacyUnknownWiFiName = "Hidden Wi‑Fi or a network named “unknown” (recorded by an earlier version of NETORA)"
+    /// The ambiguous ID written by schema version 1. Only the migration uses it.
+    static let version1AmbiguousWiFiID = "wifi:unknown"
+
+    /// Prefix of IDs that replaced a network's real ID after "Forget network name".
+    public static let forgottenIDPrefix = "forgotten:"
+    public static let forgottenName = "Forgotten network"
+    public static func isForgotten(_ id: String) -> Bool { id.hasPrefix(forgottenIDPrefix) }
+
+    /// ID for a named Wi‑Fi network (`wifi:<SSID>`), or `hiddenWiFiID` when there is no name.
     public static func wifiID(ssid: String?) -> String {
-        guard let ssid, !ssid.isEmpty else { return unknownWiFiID }
+        guard let ssid, !ssid.isEmpty else { return hiddenWiFiID }
         return "wifi:" + ssid
     }
 }

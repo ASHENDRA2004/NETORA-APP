@@ -154,7 +154,7 @@ final class NetworkInfoService: NSObject, CLLocationManagerDelegate, @unchecked 
             if let ssid = s.ssid, !ssid.isEmpty {
                 return NetworkProfile(id: NetworkProfile.wifiID(ssid: ssid), name: ssid, kind: kind, firstSeen: date, lastSeen: date)
             }
-            return NetworkProfile(id: NetworkProfile.unknownWiFiID, name: "Wi‑Fi (name hidden)", kind: kind, firstSeen: date, lastSeen: date)
+            return NetworkProfile(id: NetworkProfile.hiddenWiFiID, name: "Wi‑Fi (name hidden)", kind: kind, firstSeen: date, lastSeen: date)
         }
         let display = s.interfaceDisplayNames[bsd] ?? bsd
         let lower = display.lowercased()

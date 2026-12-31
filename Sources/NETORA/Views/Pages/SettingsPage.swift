@@ -10,6 +10,7 @@ struct SettingsPage: View {
     @State private var launchError: String?
     @State private var confirmDelete = false
     @State private var dbSize: UInt64 = 0
+    @State private var storageMessage: String?
     @State private var notificationStatus = "Unknown"
 
     var body: some View {
@@ -105,12 +106,29 @@ struct SettingsPage: View {
                 HStack {
                     Button("Export usage history (CSV)…") {
                         model.flushAndRefresh()
-                        ExportService.save(data: Data(model.store.exportUsageCSV().utf8), suggestedName: "NETORA usage history.csv", type: .commaSeparatedText)
+                        do {
+                            let csv = try model.store.exportUsageCSV()
+                            storageMessage = nil
+                            ExportService.save(data: Data(csv.utf8), suggestedName: "NETORA usage history.csv", type: .commaSeparatedText)
+                        } catch {
+                            StoreLog.failed("Exporting usage history", error)
+                            storageMessage = StoreLog.message(error) + " Nothing was exported."
+                        }
                     }
                     Button("Export app history (CSV)…") {
                         model.flushAndRefresh()
-                        ExportService.save(data: Data(model.store.exportAppUsageCSV().utf8), suggestedName: "NETORA app history.csv", type: .commaSeparatedText)
+                        do {
+                            let csv = try model.store.exportAppUsageCSV()
+                            storageMessage = nil
+                            ExportService.save(data: Data(csv.utf8), suggestedName: "NETORA app history.csv", type: .commaSeparatedText)
+                        } catch {
+                            StoreLog.failed("Exporting app history", error)
+                            storageMessage = StoreLog.message(error) + " Nothing was exported."
+                        }
                     }
+                }
+                if let storageMessage {
+                    Text(storageMessage).font(.caption).foregroundStyle(.orange)
                 }
                 Button("Delete all data…", role: .destructive) { confirmDelete = true }
             }
@@ -147,7 +165,7 @@ struct SettingsPage: View {
             Section("About NETORA") {
                 LabeledContent("Version", value: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev")
                                + " (" + (Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") + ")")
-                LabeledContent("Tracking since", value: model.store.meta("firstLaunch").flatMap(Double.init).map { Fmt.dateTime.string(from: Date(timeIntervalSince1970: $0)) } ?? "—")
+                LabeledContent("Tracking since", value: trackingSinceText)
                 Text("NETORA measures data used by this Mac. Your provider may count differently; NETORA never purchases data.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -156,7 +174,7 @@ struct SettingsPage: View {
         .scrollContentBackground(.hidden)
         .navigationTitle("Settings")
         .onAppear {
-            dbSize = model.store.databaseSizeBytes()
+            updateDatabaseSize()
             launchAtLogin = LaunchAtLogin.isEnabled
             NotificationService.shared.authorizationStatus { s in
                 switch s {
@@ -169,9 +187,28 @@ struct SettingsPage: View {
             }
         }
         .confirmationDialog("Delete all NETORA data?", isPresented: $confirmDelete) {
-            Button("Delete everything", role: .destructive) { model.deleteAllData(); dbSize = model.store.databaseSizeBytes() }
+            Button("Delete everything", role: .destructive) { model.deleteAllData(); updateDatabaseSize() }
         } message: {
             Text("This permanently erases all usage history, network profiles, data plans and reports from this Mac. It cannot be undone. Consider exporting your history first.")
+        }
+    }
+
+    private func updateDatabaseSize() {
+        do {
+            dbSize = try model.store.databaseSizeBytes()
+        } catch {
+            // Keep showing the last size that could be read.
+            StoreLog.failed("Reading the database size", error)
+        }
+    }
+
+    private var trackingSinceText: String {
+        do {
+            guard let value = try model.store.meta("firstLaunch").flatMap(Double.init) else { return "—" }
+            return Fmt.dateTime.string(from: Date(timeIntervalSince1970: value))
+        } catch {
+            StoreLog.failed("Reading the tracking start date", error)
+            return "Couldn’t read the date"
         }
     }
 

@@ -18,7 +18,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--render-report-pdf"), i + 1 < args.count {
             let cal = settings.calendar
-            let r = ReportBuilder(store: model.store, calendar: cal).weekly(for: cal.weekInterval(containing: Date()))
+            let r: WeeklyReport
+            do {
+                r = try ReportBuilder(store: model.store, calendar: cal).weekly(for: cal.weekInterval(containing: Date()))
+            } catch {
+                print("PDF failed: " + StoreLog.message(error))
+                exit(1)
+            }
             let ok = PDFExporter.write(report: ReportDisplay(weekly: r, title: "Weekly Report"), unit: settings.unitStyle,
                                        to: URL(fileURLWithPath: args[i + 1]))
             print(ok ? "PDF written" : "PDF failed")

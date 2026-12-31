@@ -57,36 +57,245 @@ public struct StoredReport: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// Why a `UsageStore` operation failed, in words that can be shown to the user as they are.
+/// The technical detail (SQLite codes, file paths) is kept separately for logs.
+public enum UsageStoreError: Error, LocalizedError, Equatable, Sendable {
+    /// The integrity check could not run (for example the file was busy or the disk had an error). Nothing was changed.
+    case integrityCheckCouldNotRun(detail: String)
+    /// The database is damaged and could not be set aside. Every file is still in its original place,
+    /// except those listed in `filesLeftInBackup`, which are in `backupFolder`.
+    case corruptDatabaseNotMoved(backupFolder: String, filesLeftInBackup: [String], detail: String)
+    case openFailed(detail: String)
+    case migrationFailed(detail: String)
+    /// The database was written by a newer NETORA. It is left untouched.
+    case newerDatabaseVersion(found: Int, supported: Int)
+    case readFailed(what: String, detail: String)
+    case writeFailed(what: String, detail: String)
+    /// The batch was collected before "Delete everything" ran, so it was discarded instead of written.
+    case batchFromBeforeDeletion
+    /// The change was saved, but leftover copies of the old data could not be cleared from the file yet.
+    case savedButCleanupIncomplete(what: String, detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .integrityCheckCouldNotRun:
+            return "NETORA couldn't check its usage database, so it didn't open it. Nothing was changed. Quit and reopen NETORA to try again."
+        case .corruptDatabaseNotMoved(let folder, let left, _):
+            if left.isEmpty {
+                return "NETORA's usage database is damaged, and NETORA couldn't move it aside to start a new one. No files were deleted."
+            }
+            return "NETORA's usage database is damaged, and NETORA couldn't move it aside to start a new one. No files were deleted. "
+                + "Some of them (\(left.joined(separator: ", "))) are now in “\(folder)”."
+        case .openFailed:
+            return "NETORA couldn't open its usage database."
+        case .migrationFailed:
+            return "NETORA couldn't update its usage database to the new format. Your data was not changed."
+        case .newerDatabaseVersion:
+            return "This usage database was created by a newer version of NETORA. Update NETORA to open it. Nothing was changed."
+        case .readFailed(let what, _):
+            return "NETORA couldn't read \(what) from its database."
+        case .writeFailed(let what, _):
+            return "NETORA couldn't save \(what). Nothing was changed."
+        case .batchFromBeforeDeletion:
+            return "Readings taken before your data was deleted were thrown away, as intended."
+        case .savedButCleanupIncomplete(let what, _):
+            return "\(what) NETORA couldn't finish clearing old copies from the database file yet; they are overwritten as NETORA keeps running."
+        }
+    }
+
+    /// True when the requested change itself was committed and only the follow-up clean-up of the file failed.
+    public var changeWasSaved: Bool {
+        if case .savedButCleanupIncomplete = self { return true }
+        return false
+    }
+
+    /// Technical detail for logs (never shown to the user as is).
+    public var technicalDetail: String {
+        switch self {
+        case .integrityCheckCouldNotRun(let d), .openFailed(let d), .migrationFailed(let d): return d
+        case .corruptDatabaseNotMoved(_, _, let d): return d
+        case .newerDatabaseVersion(let found, let supported): return "user_version \(found) > \(supported)"
+        case .readFailed(_, let d), .writeFailed(_, let d), .savedButCleanupIncomplete(_, let d): return d
+        case .batchFromBeforeDeletion: return "stale batch"
+        }
+    }
+}
+
+/// File operations used when a damaged database is moved aside. Tests swap in failing versions.
+struct StoreFileSystem: Sendable {
+    var fileExists: @Sendable (String) -> Bool
+    var fileSize: @Sendable (String) throws -> UInt64
+    var createDirectory: @Sendable (String) throws -> Void
+    var moveItem: @Sendable (_ from: String, _ to: String) throws -> Void
+    var removeEmptyDirectory: @Sendable (String) throws -> Void
+
+    static let standard = StoreFileSystem(
+        fileExists: { FileManager.default.fileExists(atPath: $0) },
+        fileSize: { path in
+            let size = try FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber
+            return size?.uint64Value ?? 0
+        },
+        createDirectory: { try FileManager.default.createDirectory(atPath: $0, withIntermediateDirectories: false) },
+        moveItem: { try FileManager.default.moveItem(atPath: $0, toPath: $1) },
+        removeEmptyDirectory: { path in
+            guard try FileManager.default.contentsOfDirectory(atPath: path).isEmpty else { return }
+            try FileManager.default.removeItem(atPath: path)
+        })
+}
+
 /// The single owner of NETORA's SQLite database. All access is serialised on a private queue,
 /// so it is safe to call from any thread / task (never call it from the main thread in hot paths).
+///
+/// Every read and write throws `UsageStoreError` on failure; nothing returns a made-up zero or empty list.
+///
+/// Sendable: `db` and `generation` are only touched inside `queue`, and every other stored property is immutable.
+/// The compiler cannot see the queue confinement, which is why this one conformance is `@unchecked`; closures
+/// sent to `queue` capture `self` (Sendable) rather than the non-Sendable connection.
 public final class UsageStore: @unchecked Sendable {
-    public static let schemaVersion = 1
+    /// 2: hidden Wi‑Fi has its own ID (`NetworkProfile.hiddenWiFiID`); old ambiguous rows become `legacyUnknownWiFiID`.
+    public static let schemaVersion = 2
     private let db: SQLiteDatabase
     private let queue = DispatchQueue(label: "app.netora.store", qos: .utility)
+    /// Bumped by `deleteAllData()`. Only read or written on `queue`.
+    private var generation: UInt64 = 0
     public let url: URL?
+    /// Set when the database was found damaged at launch: the folder now holding the damaged files.
+    /// NETORA started with a new, empty database. Show this to the user.
+    public let recoveredCorruptDatabaseBackup: URL?
 
-    public init(url: URL?) throws {
+    public convenience init(url: URL?) throws {
+        try self.init(url: url, fileSystem: .standard)
+    }
+
+    init(url: URL?, fileSystem: StoreFileSystem) throws {
         self.url = url
         if let url {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            } catch {
+                throw UsageStoreError.openFailed(detail: "creating the NETORA folder failed: \(error)")
+            }
+            let (opened, backup) = try Self.openVerified(path: url.path, fileSystem: fileSystem)
+            db = opened
+            recoveredCorruptDatabaseBackup = backup
+        } else {
+            do { db = try SQLiteDatabase(path: ":memory:") } catch { throw UsageStoreError.openFailed(detail: "\(error)") }
+            recoveredCorruptDatabaseBackup = nil
         }
-        let path = url?.path ?? ":memory:"
-        var opened = try SQLiteDatabase(path: path)
-        if url != nil, !opened.integrityOK() {
-            // Corrupt database: keep the damaged file for inspection and start fresh rather than crash.
-            let backup = path + ".corrupt-\(Int(Date().timeIntervalSince1970))"
-            try? FileManager.default.moveItem(atPath: path, toPath: backup)
-            try? FileManager.default.removeItem(atPath: path + "-wal")
-            try? FileManager.default.removeItem(atPath: path + "-shm")
-            opened = try SQLiteDatabase(path: path)
-        }
-        db = opened
         try migrate()
     }
 
+    /// Checks an existing file before using it. Only a *confirmed* corruption (SQLite reports problems, or says the
+    /// file is damaged or not a database) moves the files aside; a check that could not run changes nothing.
+    private static func openVerified(path: String, fileSystem fs: StoreFileSystem) throws -> (SQLiteDatabase, URL?) {
+        var backup: URL?
+        if fs.fileExists(path) {
+            let verdict: IntegrityResult
+            do {
+                verdict = try checkIntegrity(path: path)
+            } catch let e as SQLiteError where e.meansCorruptFile {
+                verdict = .corrupt([e.message])
+            } catch {
+                throw UsageStoreError.integrityCheckCouldNotRun(detail: "\(error)")
+            }
+            if case .corrupt(let problems) = verdict {
+                backup = try moveAsideCorrupt(path: path, problems: problems, fileSystem: fs)
+            }
+        }
+        do {
+            return (try SQLiteDatabase(path: path), backup)
+        } catch {
+            throw UsageStoreError.openFailed(detail: "\(error)")
+        }
+    }
+
+    /// Runs the check on its own read-only connection, which does not switch the journal mode and does not checkpoint
+    /// or delete the WAL when it closes. The connection is closed before returning, so the files can be moved.
+    private static func checkIntegrity(path: String) throws -> IntegrityResult {
+        let checker = try SQLiteDatabase(path: path, readOnly: true)
+        let verdict = try checker.quickCheck()
+        try checker.close()
+        return verdict
+    }
+
+    /// Moves the database and its `-wal` / `-shm` files together into a new timestamped folder next to them,
+    /// checking each move. If any move fails, the files already moved are put back and nothing is deleted.
+    private static func moveAsideCorrupt(path: String, problems: [String], fileSystem fs: StoreFileSystem) throws -> URL {
+        let dbURL = URL(fileURLWithPath: path)
+        let dir = dbURL.deletingLastPathComponent()
+        let name = dbURL.lastPathComponent
+        let stamp = Self.backupStamp.string(from: Date())
+        var folder = dir.appendingPathComponent("\(name).damaged-\(stamp)", isDirectory: true)
+        var n = 2
+        while fs.fileExists(folder.path) {
+            folder = dir.appendingPathComponent("\(name).damaged-\(stamp)-\(n)", isDirectory: true)
+            n += 1
+        }
+        let problemText = problems.prefix(5).joined(separator: "; ")
+        do {
+            try fs.createDirectory(folder.path)
+        } catch {
+            throw UsageStoreError.corruptDatabaseNotMoved(backupFolder: folder.path, filesLeftInBackup: [],
+                                                          detail: "creating backup folder failed: \(error) (problems: \(problemText))")
+        }
+
+        var moved: [(from: String, to: String)] = []
+        for suffix in ["", "-wal", "-shm"] {
+            let from = path + suffix
+            guard fs.fileExists(from) else { continue }
+            let to = folder.appendingPathComponent(name + suffix).path
+            do {
+                let size = try fs.fileSize(from)
+                try fs.moveItem(from, to)
+                moved.append((from, to))
+                guard fs.fileExists(to), !fs.fileExists(from), try fs.fileSize(to) == size else {
+                    throw SQLiteError(code: 0, message: "move of \(name + suffix) could not be verified")
+                }
+            } catch {
+                // Put everything back where it was. Anything that cannot go back stays in the backup folder.
+                var stuck: [String] = []
+                for m in moved.reversed() where fs.fileExists(m.to) && !fs.fileExists(m.from) {
+                    do { try fs.moveItem(m.to, m.from) } catch { stuck.append(URL(fileURLWithPath: m.to).lastPathComponent) }
+                }
+                var detail = "moving \(name + suffix) failed: \(error) (problems: \(problemText))"
+                if stuck.isEmpty {
+                    do { try fs.removeEmptyDirectory(folder.path) } catch { detail += "; empty backup folder left in place: \(error)" }
+                }
+                throw UsageStoreError.corruptDatabaseNotMoved(backupFolder: folder.path, filesLeftInBackup: stuck, detail: detail)
+            }
+        }
+        return folder
+    }
+
+    private static let backupStamp: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "UTC")
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f
+    }()
+
     /// Returns cached pages to the system. Call when the UI closes and the app goes back to idling in the menu bar.
     public func releaseMemory() {
-        queue.async { [db] in db.releaseMemory() }
+        queue.async { [self] in db.releaseMemory() }
+    }
+
+    /// Runs a read on the store queue, turning any failure into a plain-language `UsageStoreError`.
+    private func read<T>(_ what: String, _ body: () throws -> T) throws -> T {
+        try queue.sync {
+            do { return try body() } catch let e as UsageStoreError { throw e } catch {
+                throw UsageStoreError.readFailed(what: what, detail: "\(error)")
+            }
+        }
+    }
+
+    /// Runs a write on the store queue. When `body` returns, the change is committed.
+    private func write<T>(_ what: String, _ body: () throws -> T) throws -> T {
+        try queue.sync {
+            do { return try body() } catch let e as UsageStoreError { throw e } catch {
+                throw UsageStoreError.writeFailed(what: what, detail: "\(error)")
+            }
+        }
     }
 
     public static func defaultURL() -> URL {
@@ -163,18 +372,82 @@ public final class UsageStore: @unchecked Sendable {
 
     private func migrate() throws {
         try queue.sync {
-            if db.userVersion < 1 {
-                try db.transaction { try db.execute(Self.schemaSQL) }
-                try db.setUserVersion(Self.schemaVersion)
+            do {
+                var version = try db.userVersion()
+                if version > Self.schemaVersion {
+                    throw UsageStoreError.newerDatabaseVersion(found: version, supported: Self.schemaVersion)
+                }
+                if version < 1 {
+                    try db.transaction {
+                        try db.execute(Self.schemaSQL)
+                        try db.setUserVersion(1)
+                    }
+                    version = 1
+                }
+                if version < 2 {
+                    // The version is written inside the same transaction, so a failure leaves the file exactly at v1.
+                    try db.transaction {
+                        try migrateHiddenWiFiNamespace()
+                        try db.setUserVersion(2)
+                    }
+                    version = 2
+                }
+            } catch let e as UsageStoreError {
+                throw e
+            } catch {
+                throw UsageStoreError.migrationFailed(detail: "\(error)")
             }
+        }
+    }
+
+    /// v1 used `wifi:unknown` for hidden Wi‑Fi, which is also the ID of a real network named “unknown”.
+    /// Old rows cannot be told apart, so they move to their own legacy ID instead of being guessed.
+    /// Plans that included the old ID keep counting exactly what they counted before: the legacy rows, new hidden
+    /// Wi‑Fi traffic and new traffic on a network really named “unknown”.
+    private func migrateHiddenWiFiNamespace() throws {
+        let old = NetworkProfile.version1AmbiguousWiFiID
+        let legacy = NetworkProfile.legacyUnknownWiFiID
+        try db.prepare("UPDATE usage SET network_id = ? WHERE network_id = ?").run(legacy, old)
+        try db.prepare("UPDATE networks SET id = ?, name = ? WHERE id = ?").run(legacy, NetworkProfile.legacyUnknownWiFiName, old)
+        try rewritePlanNetworkIDs { ids in
+            guard ids.contains(old) else { return nil }
+            var out: [String] = []
+            for id in ids {
+                let expanded = id == old ? [legacy, NetworkProfile.hiddenWiFiID, old] : [id]
+                for e in expanded where !out.contains(e) { out.append(e) }
+            }
+            return out
+        }
+    }
+
+    /// Rewrites each plan's `networkIDs` in its stored JSON. Only plans whose list changes are written back,
+    /// and nothing else in the JSON is touched. Must run on `queue`, inside a transaction.
+    private func rewritePlanNetworkIDs(_ transform: ([String]) -> [String]?) throws {
+        let rows = try db.prepare("SELECT id, json FROM plans").map { ($0.string(0), $0.string(1)) }
+        let update = try db.prepare("UPDATE plans SET json = ? WHERE id = ?")
+        for (id, json) in rows {
+            var root = try JSONSerialization.jsonObject(with: Data(json.utf8))
+            guard var dict = root as? [String: Any], let ids = dict["networkIDs"] as? [String],
+                  let newIDs = transform(ids) else { continue }
+            dict["networkIDs"] = newIDs
+            root = dict
+            let data = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
+            try update.run(String(decoding: data, as: UTF8.self), id)
         }
     }
 
     // MARK: - Writing
 
-    public func record(_ batch: UsageBatch) throws {
+    /// The current data generation. Capture it when you start collecting a batch and pass it to `record`, so a batch
+    /// collected before `deleteAllData()` can never write old traffic back.
+    public var dataGeneration: UInt64 { queue.sync { generation } }
+
+    /// Writes the batch in one transaction. When this returns, the batch is committed; when it throws, nothing was.
+    /// - Parameter expectedGeneration: if given and `deleteAllData()` has run since, throws `.batchFromBeforeDeletion`.
+    public func record(_ batch: UsageBatch, expectedGeneration: UInt64? = nil) throws {
         guard !batch.isEmpty else { return }
-        try queue.sync {
+        try write("the latest usage readings") {
+            if let expectedGeneration, expectedGeneration != generation { throw UsageStoreError.batchFromBeforeDeletion }
             try db.transaction {
                 let u = try db.prepare("""
                     INSERT INTO usage(bucket, network_id, rx, tx, approx) VALUES(?,?,?,?,?)
@@ -222,12 +495,15 @@ public final class UsageStore: @unchecked Sendable {
         }
     }
 
-    public func loadCheckpoints() -> [CounterCheckpoint] {
-        queue.sync {
-            (try? db.prepare("SELECT name, idx, rx, tx, boot_time, saved_at FROM checkpoints").map {
-                CounterCheckpoint(name: $0.string(0), index: UInt32($0.int(1)), rxBytes: $0.uint(2), txBytes: $0.uint(3),
-                                  bootTime: $0.int(4), savedAt: $0.date(5))
-            }) ?? []
+    public func loadCheckpoints() throws -> [CounterCheckpoint] {
+        try read("the saved traffic counters") {
+            try db.prepare("SELECT name, idx, rx, tx, boot_time, saved_at FROM checkpoints").map {
+                guard let index = UInt32(exactly: $0.int(1)) else {
+                    throw SQLiteError(code: 0, message: "checkpoint index \($0.int(1)) is out of range")
+                }
+                return CounterCheckpoint(name: $0.string(0), index: index, rxBytes: $0.uint(2), txBytes: $0.uint(3),
+                                         bootTime: $0.int(4), savedAt: $0.date(5))
+            }
         }
     }
 
@@ -238,139 +514,251 @@ public final class UsageStore: @unchecked Sendable {
         return (" AND network_id IN (" + ids.map { _ in "?" }.joined(separator: ",") + ")", ids)
     }
 
-    public func totals(in interval: DateInterval, networkIDs: [String]? = nil) -> Totals {
-        let (clause, params) = networkFilter(networkIDs)
-        return queue.sync {
-            let sql = "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(approx),0) FROM usage WHERE bucket >= ? AND bucket < ?" + clause
-            let values: [SQLBindable] = [TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))] + params
-            return (try? db.prepare(sql).first(values) { Totals(rxBytes: $0.uint(0), txBytes: $0.uint(1), approximateBytes: $0.uint(2)) }) ?? Totals()
-        } ?? Totals()
+    private func bounds(_ interval: DateInterval) -> [SQLBindable] {
+        [TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))]
     }
 
-    public func bucketRows(in interval: DateInterval, networkIDs: [String]? = nil) -> [Aggregator.Row] {
+    public func totals(in interval: DateInterval, networkIDs: [String]? = nil) throws -> Totals {
         let (clause, params) = networkFilter(networkIDs)
-        return queue.sync {
-            let sql = "SELECT bucket, SUM(rx), SUM(tx) FROM usage WHERE bucket >= ? AND bucket < ?" + clause + " GROUP BY bucket ORDER BY bucket"
-            let values: [SQLBindable] = [TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))] + params
-            return (try? db.prepare(sql).map(values) { Aggregator.Row(bucket: $0.int(0), rx: $0.uint(1), tx: $0.uint(2)) }) ?? []
+        return try read("usage totals") {
+            let sql = "SELECT COALESCE(SUM(rx),0), COALESCE(SUM(tx),0), COALESCE(SUM(approx),0) FROM usage WHERE bucket >= ? AND bucket < ?" + clause
+            guard let t = try db.prepare(sql).first(bounds(interval) + params, {
+                Totals(rxBytes: $0.uint(0), txBytes: $0.uint(1), approximateBytes: $0.uint(2))
+            }) else { throw SQLiteError(code: 0, message: "aggregate query returned no row") }
+            return t
         }
     }
 
-    public func coverage(in interval: DateInterval) -> [Int64: Int] {
-        queue.sync {
+    public func bucketRows(in interval: DateInterval, networkIDs: [String]? = nil) throws -> [Aggregator.Row] {
+        let (clause, params) = networkFilter(networkIDs)
+        return try read("usage history") {
+            let sql = "SELECT bucket, SUM(rx), SUM(tx) FROM usage WHERE bucket >= ? AND bucket < ?" + clause + " GROUP BY bucket ORDER BY bucket"
+            return try db.prepare(sql).map(bounds(interval) + params) { Aggregator.Row(bucket: $0.int(0), rx: $0.uint(1), tx: $0.uint(2)) }
+        }
+    }
+
+    public func coverage(in interval: DateInterval) throws -> [Int64: Int] {
+        try read("monitoring coverage") {
             var out: [Int64: Int] = [:]
-            try? db.prepare("SELECT bucket, seconds FROM coverage WHERE bucket >= ? AND bucket < ?")
-                .query([TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))]) {
-                    out[$0.int(0)] = Int($0.int(1))
-                }
+            try db.prepare("SELECT bucket, seconds FROM coverage WHERE bucket >= ? AND bucket < ?").query(bounds(interval)) {
+                out[$0.int(0)] = Int($0.int(1))
+            }
             return out
         }
     }
 
-    public func daily(in interval: DateInterval, calendar: Calendar, networkIDs: [String]? = nil) -> [DayUsage] {
-        Aggregator.daily(rows: bucketRows(in: interval, networkIDs: networkIDs),
-                         coverage: coverage(in: interval), interval: interval, calendar: calendar)
+    public func daily(in interval: DateInterval, calendar: Calendar, networkIDs: [String]? = nil) throws -> [DayUsage] {
+        Aggregator.daily(rows: try bucketRows(in: interval, networkIDs: networkIDs),
+                         coverage: try coverage(in: interval), interval: interval, calendar: calendar)
     }
 
-    public func appTotals(in interval: DateInterval, limit: Int? = nil) -> [AppUsage] {
-        queue.sync {
+    public func appTotals(in interval: DateInterval, limit: Int? = nil) throws -> [AppUsage] {
+        try read("app usage") {
             var sql = """
                 SELECT u.app_id, COALESCE(a.name, u.app_id), a.bundle_path, COALESCE(a.is_system, 0), SUM(u.rx), SUM(u.tx)
                 FROM app_usage u LEFT JOIN apps a ON a.app_id = u.app_id
                 WHERE u.bucket >= ? AND u.bucket < ?
                 GROUP BY u.app_id ORDER BY SUM(u.rx) + SUM(u.tx) DESC
                 """
-            if let limit { sql += " LIMIT \(limit)" }
-            return (try? db.prepare(sql).map([TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))]) {
+            var params = bounds(interval)
+            if let limit {
+                sql += " LIMIT ?"
+                params.append(limit)
+            }
+            return try db.prepare(sql).map(params) {
                 AppUsage(app: AppIdentity(id: $0.string(0), displayName: $0.string(1), bundlePath: $0.optString(2), isSystem: $0.int(3) != 0)
                             .withFriendlyName(),
                          rxBytes: $0.uint(4), txBytes: $0.uint(5))
-            }) ?? []
+            }
         }
     }
 
-    public func appRows(appID: String, in interval: DateInterval) -> [Aggregator.Row] {
-        queue.sync {
-            (try? db.prepare("SELECT bucket, rx, tx FROM app_usage WHERE app_id = ? AND bucket >= ? AND bucket < ? ORDER BY bucket")
-                .map([appID, TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))]) {
+    public func appRows(appID: String, in interval: DateInterval) throws -> [Aggregator.Row] {
+        try read("app usage history") {
+            try db.prepare("SELECT bucket, rx, tx FROM app_usage WHERE app_id = ? AND bucket >= ? AND bucket < ? ORDER BY bucket")
+                .map([appID] + bounds(interval)) {
                     Aggregator.Row(bucket: $0.int(0), rx: $0.uint(1), tx: $0.uint(2))
-                }) ?? []
+                }
         }
     }
 
-    public func networkTotals(in interval: DateInterval) -> [NetworkUsage] {
-        queue.sync {
-            (try? db.prepare("""
-                SELECT u.network_id, COALESCE(n.custom_name, n.name, u.network_id), COALESCE(n.kind, 'unattributed'), SUM(u.rx), SUM(u.tx)
+    public func networkTotals(in interval: DateInterval) throws -> [NetworkUsage] {
+        try read("usage by network") {
+            try db.prepare("""
+                SELECT u.network_id, COALESCE(n.custom_name, n.name, u.network_id), n.kind, SUM(u.rx), SUM(u.tx)
                 FROM usage u LEFT JOIN networks n ON n.id = u.network_id
                 WHERE u.bucket >= ? AND u.bucket < ?
                 GROUP BY u.network_id ORDER BY SUM(u.rx) + SUM(u.tx) DESC
-                """).map([TimeBucket.start(for: interval.start), Int64(ceil(interval.end.timeIntervalSince1970))]) {
+                """).map(bounds(interval)) {
                     let id = $0.string(0)
-                    let name = id == NetworkProfile.unattributedID ? "Unattributed (gaps / sleep)" : $0.string(1)
-                    return NetworkUsage(networkID: id, name: name, kind: NetworkKind(rawValue: $0.string(2)) ?? .other,
-                                        rxBytes: $0.uint(3), txBytes: $0.uint(4))
-                }) ?? []
+                    let kind: NetworkKind
+                    let name: String
+                    if id == NetworkProfile.unattributedID {
+                        (name, kind) = ("Unattributed (gaps / sleep)", .unattributed)
+                    } else if $0.isNull(2) {
+                        // No profile. A removed profile keeps showing its ID (see `deleteNetworkProfile`);
+                        // a forgotten network never shows its anonymous ID.
+                        (name, kind) = (NetworkProfile.isForgotten(id) ? NetworkProfile.forgottenName : $0.string(1), .unattributed)
+                    } else {
+                        (name, kind) = ($0.string(1), NetworkKind(rawValue: $0.string(2)) ?? .other)
+                    }
+                    return NetworkUsage(networkID: id, name: name, kind: kind, rxBytes: $0.uint(3), txBytes: $0.uint(4))
+                }
         }
     }
 
-    public func earliestRecord() -> Date? {
-        queue.sync {
-            let v: Int64?? = try? db.prepare("SELECT MIN(bucket) FROM usage").first { $0.isNull(0) ? nil : $0.int(0) }
-            guard let b = (v ?? nil) ?? nil else { return nil }
+    public func earliestRecord() throws -> Date? {
+        try read("the start of your history") {
+            let v: Int64?? = try db.prepare("SELECT MIN(bucket) FROM usage").first { $0.isNull(0) ? nil : $0.int(0) }
+            guard let b = v ?? nil else { return nil }
             return TimeBucket.date(b)
         }
     }
 
     // MARK: - Networks
 
-    public func networks() -> [NetworkProfile] {
-        queue.sync {
-            (try? db.prepare("SELECT id, name, custom_name, kind, first_seen, last_seen FROM networks ORDER BY last_seen DESC").map {
+    public func networks() throws -> [NetworkProfile] {
+        try read("your networks") {
+            try db.prepare("SELECT id, name, custom_name, kind, first_seen, last_seen FROM networks ORDER BY last_seen DESC").map {
                 NetworkProfile(id: $0.string(0), name: $0.string(1), customName: $0.optString(2),
                                kind: NetworkKind(rawValue: $0.string(3)) ?? .other, firstSeen: $0.date(4), lastSeen: $0.date(5))
-            }) ?? []
+            }
+        }
+    }
+
+    /// Network IDs that have usage history but no profile (for example after "Remove profile").
+    /// These IDs can still contain a Wi‑Fi name; pass them to `forgetNetworkName(id:)` to anonymise them.
+    public func networkIDsWithoutProfile() throws -> [String] {
+        try read("your networks") {
+            try db.prepare("""
+                SELECT DISTINCT u.network_id FROM usage u LEFT JOIN networks n ON n.id = u.network_id
+                WHERE n.id IS NULL AND u.network_id <> ? ORDER BY u.network_id
+                """).map([NetworkProfile.unattributedID]) { $0.string(0) }
+                .filter { !NetworkProfile.isForgotten($0) }
         }
     }
 
     public func renameNetwork(id: String, to name: String?) throws {
-        try queue.sync {
+        try write("the network name") {
             let value = name?.trimmingCharacters(in: .whitespaces)
             try db.prepare("UPDATE networks SET custom_name = ? WHERE id = ?").run(value?.isEmpty == true ? nil : value, id)
         }
     }
 
-    /// Removes the profile only; its historical usage remains in totals.
+    /// Removes the profile only. Its historical usage stays in totals, reports and plans under the same network ID,
+    /// which for Wi‑Fi contains the network name. Use `forgetNetworkName(id:)` to remove the name from history.
     public func deleteNetworkProfile(id: String) throws {
-        try queue.sync { try db.prepare("DELETE FROM networks WHERE id = ?").run(id) }
+        try write("the change to your networks") { try db.prepare("DELETE FROM networks WHERE id = ?").run(id) }
+    }
+
+    /// Removes a network's name and ID from everything NETORA has stored, without losing any usage:
+    /// history rows, the profile, data plans' network lists and saved reports all move to a new anonymous ID
+    /// labelled “Forgotten network”. Plans that included the network keep counting its traffic.
+    /// Runs in one transaction. Returns the new anonymous ID (or `id` itself when there is no name to forget).
+    @discardableResult
+    public func forgetNetworkName(id: String) throws -> String {
+        guard id != NetworkProfile.unattributedID, !NetworkProfile.isForgotten(id) else { return id }
+        let newID = NetworkProfile.forgottenIDPrefix + UUID().uuidString
+        try write("the change to your networks") {
+            try db.transaction {
+                try db.prepare("UPDATE usage SET network_id = ? WHERE network_id = ?").run(newID, id)
+                let profile = try db.prepare("SELECT kind, first_seen, last_seen FROM networks WHERE id = ?")
+                    .first([id]) { ($0.string(0), $0.double(1), $0.double(2)) }
+                try db.prepare("DELETE FROM networks WHERE id = ?").run(id)
+                if let p = profile {
+                    try db.prepare("INSERT INTO networks(id, name, custom_name, kind, first_seen, last_seen) VALUES(?,?,NULL,?,?,?)")
+                        .run(newID, NetworkProfile.forgottenName, p.0, p.1, p.2)
+                }
+                try rewritePlanNetworkIDs { ids in
+                    ids.contains(id) ? ids.map { $0 == id ? newID : $0 } : nil
+                }
+                try rewriteReports(forgetting: id, as: newID)
+            }
+        }
+        try clearOldPageCopies(after: "The network name was removed.")
+        return newID
+    }
+
+    /// Replaces the network everywhere inside saved report JSON. Must run on `queue`, inside a transaction.
+    private func rewriteReports(forgetting id: String, as newID: String) throws {
+        let rows = try db.prepare("SELECT id, json FROM reports").map { ($0.string(0), $0.string(1)) }
+        let update = try db.prepare("UPDATE reports SET json = ? WHERE id = ?")
+        for (reportID, json) in rows {
+            let root = try JSONSerialization.jsonObject(with: Data(json.utf8))
+            var changed = false
+            let rewritten = Self.anonymise(root, id: id, newID: newID, changed: &changed)
+            guard changed else { continue }
+            let data = try JSONSerialization.data(withJSONObject: rewritten, options: [.prettyPrinted, .sortedKeys])
+            try update.run(String(decoding: data, as: UTF8.self), reportID)
+        }
+    }
+
+    /// Walks decoded JSON: any string equal to `id` becomes `newID`, and any object whose `networkID` is `id`
+    /// also gets `name` set to “Forgotten network”.
+    static func anonymise(_ value: Any, id: String, newID: String, changed: inout Bool) -> Any {
+        if let s = value as? String {
+            if s == id { changed = true; return newID }
+            return s
+        }
+        if let array = value as? [Any] {
+            return array.map { anonymise($0, id: id, newID: newID, changed: &changed) }
+        }
+        if var dict = value as? [String: Any] {
+            let isThisNetwork = (dict["networkID"] as? String) == id
+            for (k, v) in dict { dict[k] = anonymise(v, id: id, newID: newID, changed: &changed) }
+            if isThisNetwork, dict["name"] != nil {
+                dict["name"] = NetworkProfile.forgottenName
+                changed = true
+            }
+            return dict
+        }
+        return value
+    }
+
+    /// After a privacy change: deleted content is already zeroed (`secure_delete`); this also empties the WAL,
+    /// which can still hold the previous versions of changed pages.
+    private func clearOldPageCopies(after what: String) throws {
+        try queue.sync {
+            do {
+                let busy = try db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").first { $0.int(0) }
+                if db.path != ":memory:", busy != 0 {
+                    throw SQLiteError(code: 5, message: "checkpoint could not complete (busy)")
+                }
+            } catch {
+                throw UsageStoreError.savedButCleanupIncomplete(what: what, detail: "\(error)")
+            }
+        }
     }
 
     // MARK: - Plans
 
-    public func plans() -> [DataPlan] {
-        queue.sync {
-            (try? db.prepare("SELECT json FROM plans ORDER BY sort, rowid").map {
+    public func plans() throws -> [DataPlan] {
+        try read("your data plans") {
+            try db.prepare("SELECT json FROM plans ORDER BY sort, rowid").map {
                 try JSONDecoder().decode(DataPlan.self, from: Data($0.string(0).utf8))
-            }) ?? []
+            }
         }
     }
 
     public func savePlan(_ plan: DataPlan, sort: Int = 0) throws {
-        let json = String(decoding: try JSONEncoder().encode(plan), as: UTF8.self)
-        try queue.sync {
+        let json: String
+        do { json = String(decoding: try JSONEncoder().encode(plan), as: UTF8.self) } catch {
+            throw UsageStoreError.writeFailed(what: "the data plan", detail: "\(error)")
+        }
+        try write("the data plan") {
             try db.prepare("INSERT INTO plans(id, sort, json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json = excluded.json, sort = excluded.sort")
                 .run(plan.id.uuidString, sort, json)
         }
     }
 
     public func deletePlan(id: UUID) throws {
-        try queue.sync { try db.prepare("DELETE FROM plans WHERE id = ?").run(id.uuidString) }
+        try write("the change to your data plans") { try db.prepare("DELETE FROM plans WHERE id = ?").run(id.uuidString) }
     }
 
     // MARK: - Reports
 
     public func saveReport(_ r: StoredReport) throws {
-        try queue.sync {
+        try write("the report") {
             try db.prepare("""
                 INSERT INTO reports(id, kind, period_start, period_end, generated_at, json) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET generated_at = excluded.generated_at, json = excluded.json
@@ -378,55 +766,55 @@ public final class UsageStore: @unchecked Sendable {
         }
     }
 
-    public func reports(kind: String? = nil) -> [StoredReport] {
-        queue.sync {
+    public func reports(kind: String? = nil) throws -> [StoredReport] {
+        try read("your saved reports") {
             let sql = "SELECT id, kind, period_start, period_end, generated_at, json FROM reports"
                 + (kind == nil ? "" : " WHERE kind = ?") + " ORDER BY period_start DESC"
             let params: [SQLBindable] = kind.map { [$0] } ?? []
-            return (try? db.prepare(sql).map(params) {
+            return try db.prepare(sql).map(params) {
                 StoredReport(id: $0.string(0), kind: $0.string(1), periodStart: $0.date(2), periodEnd: $0.date(3),
                              generatedAt: $0.date(4), json: Data($0.string(5).utf8))
-            }) ?? []
+            }
         }
     }
 
-    public func hasReport(id: String) -> Bool {
-        queue.sync { ((try? db.prepare("SELECT 1 FROM reports WHERE id = ?").first([id]) { _ in true }) ?? nil) ?? false }
+    public func hasReport(id: String) throws -> Bool {
+        try read("your saved reports") { try db.prepare("SELECT 1 FROM reports WHERE id = ?").first([id]) { _ in true } ?? false }
     }
 
     // MARK: - Alerts & meta
 
-    public func alertWasSent(_ key: String) -> Bool {
-        queue.sync { ((try? db.prepare("SELECT 1 FROM alert_log WHERE key = ?").first([key]) { _ in true }) ?? nil) ?? false }
+    public func alertWasSent(_ key: String) throws -> Bool {
+        try read("the alert history") { try db.prepare("SELECT 1 FROM alert_log WHERE key = ?").first([key]) { _ in true } ?? false }
     }
 
-    public func lastAlert(_ key: String) -> Date? {
-        queue.sync { ((try? db.prepare("SELECT sent_at FROM alert_log WHERE key = ?").first([key]) { $0.date(0) }) ?? nil) }
+    public func lastAlert(_ key: String) throws -> Date? {
+        try read("the alert history") { try db.prepare("SELECT sent_at FROM alert_log WHERE key = ?").first([key]) { $0.date(0) } }
     }
 
-    public func markAlertSent(_ key: String, at date: Date = Date()) {
-        queue.sync {
-            try? db.prepare("INSERT INTO alert_log(key, sent_at) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET sent_at = excluded.sent_at")
+    public func markAlertSent(_ key: String, at date: Date = Date()) throws {
+        try write("the alert history") {
+            try db.prepare("INSERT INTO alert_log(key, sent_at) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET sent_at = excluded.sent_at")
                 .run(key, date)
         }
     }
 
-    public func meta(_ key: String) -> String? {
-        queue.sync { ((try? db.prepare("SELECT value FROM meta WHERE key = ?").first([key]) { $0.string(0) }) ?? nil) }
+    public func meta(_ key: String) throws -> String? {
+        try read("NETORA's saved state") { try db.prepare("SELECT value FROM meta WHERE key = ?").first([key]) { $0.string(0) } }
     }
 
-    public func setMeta(_ key: String, _ value: String) {
-        queue.sync {
-            try? db.prepare("INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value)
+    public func setMeta(_ key: String, _ value: String) throws {
+        try write("NETORA's saved state") {
+            try db.prepare("INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value)
         }
     }
 
     // MARK: - Maintenance & privacy
 
-    /// Deletes detailed records older than `date` (history retention).
+    /// Deletes detailed records older than `date` (history retention). Throws if nothing was committed.
     public func prune(before date: Date) throws {
         let b = TimeBucket.start(for: date)
-        try queue.sync {
+        try write("the history clean-up") {
             try db.transaction {
                 try db.prepare("DELETE FROM usage WHERE bucket < ?").run(b)
                 try db.prepare("DELETE FROM app_usage WHERE bucket < ?").run(b)
@@ -436,47 +824,67 @@ public final class UsageStore: @unchecked Sendable {
         }
     }
 
-    /// Erases all history, profiles, plans and reports.
-    public func deleteAllData() throws {
-        try queue.sync {
+    /// Erases all history, profiles, plans and reports in one transaction on the store queue, and moves to a new
+    /// data generation so batches collected earlier are refused by `record(_:expectedGeneration:)`.
+    /// Returns the new generation. If it throws `.savedButCleanupIncomplete`, the data *was* deleted.
+    @discardableResult
+    public func deleteAllData() throws -> UInt64 {
+        let newGeneration: UInt64 = try write("the deletion") {
             try db.transaction {
                 for t in ["usage", "app_usage", "apps", "coverage", "networks", "plans", "reports", "alert_log", "checkpoints", "meta"] {
                     try db.execute("DELETE FROM \(t)")
                 }
             }
-            try? db.execute("VACUUM")
+            generation &+= 1
+            return generation
         }
+        // Shrink the file and empty the WAL so the deleted rows are gone from disk, not just unreachable.
+        try queue.sync {
+            do { try db.execute("VACUUM") } catch {
+                throw UsageStoreError.savedButCleanupIncomplete(what: "Your data was deleted.", detail: "VACUUM: \(error)")
+            }
+        }
+        try clearOldPageCopies(after: "Your data was deleted.")
+        return newGeneration
     }
 
-    public func databaseSizeBytes() -> UInt64 {
+    /// Size of the database and its `-wal` / `-shm` files. Files that don't exist count as zero.
+    public func databaseSizeBytes() throws -> UInt64 {
         guard let url else { return 0 }
         let paths = [url.path, url.path + "-wal", url.path + "-shm"]
-        return paths.reduce(0) { sum, p in
-            sum + ((try? FileManager.default.attributesOfItem(atPath: p)[.size] as? NSNumber)?.uint64Value ?? 0)
+        do {
+            return try paths.reduce(UInt64(0)) { sum, p in
+                guard FileManager.default.fileExists(atPath: p) else { return sum }
+                return sum + (try StoreFileSystem.standard.fileSize(p))
+            }
+        } catch {
+            throw UsageStoreError.readFailed(what: "the database size", detail: "\(error)")
         }
     }
 
     /// Full history export (CSV) — one row per 15-minute bucket and network.
-    public func exportUsageCSV() -> String {
-        queue.sync {
+    public func exportUsageCSV() throws -> String {
+        try read("your usage history") {
             var lines = ["bucket_start_utc,network_id,network_name,downloaded_bytes,uploaded_bytes,approximate_bytes"]
             let iso = ISO8601DateFormatter()
-            try? db.prepare("""
+            try db.prepare("""
                 SELECT u.bucket, u.network_id, COALESCE(n.custom_name, n.name, ''), u.rx, u.tx, u.approx
                 FROM usage u LEFT JOIN networks n ON n.id = u.network_id ORDER BY u.bucket
                 """).query {
-                    lines.append([iso.string(from: TimeBucket.date($0.int(0))), CSV.escape($0.string(1)), CSV.escape($0.string(2)),
+                    let id = $0.string(1)
+                    let name = NetworkProfile.isForgotten(id) && $0.string(2).isEmpty ? NetworkProfile.forgottenName : $0.string(2)
+                    lines.append([iso.string(from: TimeBucket.date($0.int(0))), CSV.escape(id), CSV.escape(name),
                                   String($0.uint(3)), String($0.uint(4)), String($0.uint(5))].joined(separator: ","))
                 }
             return lines.joined(separator: "\n") + "\n"
         }
     }
 
-    public func exportAppUsageCSV() -> String {
-        queue.sync {
+    public func exportAppUsageCSV() throws -> String {
+        try read("your app history") {
             var lines = ["bucket_start_utc,app_id,app_name,downloaded_bytes,uploaded_bytes"]
             let iso = ISO8601DateFormatter()
-            try? db.prepare("""
+            try db.prepare("""
                 SELECT u.bucket, u.app_id, COALESCE(a.name, ''), u.rx, u.tx FROM app_usage u
                 LEFT JOIN apps a ON a.app_id = u.app_id ORDER BY u.bucket
                 """).query {

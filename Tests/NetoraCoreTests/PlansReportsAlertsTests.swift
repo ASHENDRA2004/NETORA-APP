@@ -56,7 +56,7 @@ struct PlanTests {
         b.add(UsageBucket(bucket: TimeBucket.start(for: date("2026-12-02 13:00")), networkID: "wifi:Cafe", rxBytes: 9_999, txBytes: 0))
         try store.record(b)
         let plan = DataPlan(name: "Home", limitBytes: 10_000, networkIDs: ["wifi:Home"], offPeak: OffPeakWindow(startHour: 0, endHour: 8, limitBytes: 5_000))
-        let s = PlanCalculator(store: store, calendar: c).status(for: plan, now: date("2026-12-05 10:00"))
+        let s = try PlanCalculator(store: store, calendar: c).status(for: plan, now: date("2026-12-05 10:00"))
         #expect(s.usedBytes == 300)
         #expect(s.offPeakUsedBytes == 1_000)
     }
@@ -167,7 +167,7 @@ struct ReportTests {
         b.networks = [NetworkProfile(id: "wifi:Home", name: "Home", kind: .wifi, firstSeen: week.start, lastSeen: week.end)]
         try store.record(b)
 
-        let r = ReportBuilder(store: store, calendar: c).weekly(for: week, now: date("2026-12-07 08:00"))
+        let r = try ReportBuilder(store: store, calendar: c).weekly(for: week, now: date("2026-12-07 08:00"))
         #expect(r.id == "weekly-2026-11-30")
         #expect(r.totals.rxBytes == 28_000)
         #expect(r.totals.txBytes == 700)
@@ -201,10 +201,10 @@ struct ReportTests {
         try store.record(b)
         let month = c.monthInterval(containing: date("2026-12-05 00:00"))
         let builder = ReportBuilder(store: store, calendar: c)
-        let inProgress = builder.monthly(for: month, now: date("2026-12-11 00:00"))
+        let inProgress = try builder.monthly(for: month, now: date("2026-12-11 00:00"))
         #expect(inProgress.estimatedMonthEndBytes != nil)
         #expect(inProgress.estimatedMonthEndBytes! > 10_000)
-        let finished = builder.monthly(for: month, now: date("2027-01-02 00:00"))
+        let finished = try builder.monthly(for: month, now: date("2027-01-02 00:00"))
         #expect(finished.estimatedMonthEndBytes == nil)
         #expect(finished.previousMonths.count == 6)
         #expect(finished.coverage.daysWithoutData.count == 21)

@@ -69,7 +69,15 @@ final class MonitorService: @unchecked Sendable {
 
     func start() {
         queue.async {
-            let resumed = self.engine.resume(from: self.store.loadCheckpoints(), bootTime: self.bootTime)
+            let checkpoints: [CounterCheckpoint]
+            do {
+                checkpoints = try self.store.loadCheckpoints()
+            } catch {
+                // Without the saved counters, traffic since the last save can't be measured, so it is not claimed.
+                StoreLog.failed("Loading the saved traffic counters", error)
+                checkpoints = []
+            }
+            let resumed = self.engine.resume(from: checkpoints, bootTime: self.bootTime)
             if !resumed {
                 // First run of this boot: baseline now. Anything before cannot be measured, and is not claimed.
                 _ = self.engine.ingest(InterfaceReader.read(), at: Date()) { _ in nil }

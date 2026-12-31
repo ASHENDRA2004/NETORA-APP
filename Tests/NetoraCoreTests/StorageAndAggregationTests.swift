@@ -31,9 +31,9 @@ struct PersistenceTests {
             try s.record(b)
         }
         let reopened = try UsageStore(url: url)
-        let t = reopened.totals(in: DateInterval(start: date("2026-12-01 00:00"), end: date("2026-12-02 00:00")))
+        let t = try reopened.totals(in: DateInterval(start: date("2026-12-01 00:00"), end: date("2026-12-02 00:00")))
         #expect(t.rxBytes == 1_000 && t.txBytes == 10)
-        #expect(reopened.loadCheckpoints().first?.rxBytes == 77)
+        #expect(try reopened.loadCheckpoints().first?.rxBytes == 77)
     }
 
     @Test func upsertsAccumulateWithoutDuplication() throws {
@@ -44,7 +44,7 @@ struct PersistenceTests {
             b.add(UsageBucket(bucket: bucket, networkID: "wifi:Home", rxBytes: 100, txBytes: 1))
             try s.record(b)
         }
-        let rows = s.bucketRows(in: DateInterval(start: date("2026-12-01 00:00"), duration: 86_400))
+        let rows = try s.bucketRows(in: DateInterval(start: date("2026-12-01 00:00"), duration: 86_400))
         #expect(rows.count == 1)
         #expect(rows[0].rx == 300)
     }
@@ -58,11 +58,11 @@ struct PersistenceTests {
         b.networks = [NetworkProfile(id: "wifi:Home", name: "Home", kind: .wifi, firstSeen: Date(), lastSeen: Date())]
         try s.record(b)
         let day = DateInterval(start: date("2026-12-01 00:00"), duration: 86_400)
-        #expect(s.totals(in: day, networkIDs: ["wifi:Home"]).rxBytes == 500)
-        #expect(s.totals(in: day).rxBytes == 700)
+        #expect(try s.totals(in: day, networkIDs: ["wifi:Home"]).rxBytes == 500)
+        #expect(try s.totals(in: day).rxBytes == 700)
         try s.renameNetwork(id: "wifi:Home", to: "My Flat")
-        #expect(s.networks().first?.displayName == "My Flat")
-        #expect(s.networkTotals(in: day).first { $0.networkID == "wifi:Home" }?.name == "My Flat")
+        #expect(try s.networks().first?.displayName == "My Flat")
+        #expect(try s.networkTotals(in: day).first { $0.networkID == "wifi:Home" }?.name == "My Flat")
     }
 
     @Test func deleteAllAndPrune() throws {
@@ -72,9 +72,9 @@ struct PersistenceTests {
         b.add(UsageBucket(bucket: TimeBucket.start(for: date("2026-12-01 10:00")), networkID: "x", rxBytes: 5, txBytes: 5))
         try s.record(b)
         try s.prune(before: date("2026-01-01 00:00"))
-        #expect(s.earliestRecord()! >= date("2026-01-01 00:00"))
+        #expect(try s.earliestRecord()! >= date("2026-01-01 00:00"))
         try s.deleteAllData()
-        #expect(s.earliestRecord() == nil)
+        #expect(try s.earliestRecord() == nil)
     }
 
     @Test func appUsageRoundTrip() throws {
@@ -84,7 +84,7 @@ struct PersistenceTests {
         b.add(AppBucket(bucket: TimeBucket.start(for: date("2026-12-01 10:00")), app: chrome, rxBytes: 900, txBytes: 100))
         b.add(AppBucket(bucket: TimeBucket.start(for: date("2026-12-01 10:00")), app: chrome, rxBytes: 100, txBytes: 0))
         try s.record(b)
-        let apps = s.appTotals(in: DateInterval(start: date("2026-12-01 00:00"), duration: 86_400))
+        let apps = try s.appTotals(in: DateInterval(start: date("2026-12-01 00:00"), duration: 86_400))
         #expect(apps.count == 1)
         #expect(apps[0].total == 1_100)
         #expect(apps[0].app.displayName == "Google Chrome")
@@ -113,7 +113,7 @@ struct AggregationTests {
         b.add(UsageBucket(bucket: TimeBucket.start(for: date("2026-12-01 23:50")), networkID: "n", rxBytes: 100, txBytes: 0))
         b.add(UsageBucket(bucket: TimeBucket.start(for: date("2026-12-02 00:05")), networkID: "n", rxBytes: 7, txBytes: 0))
         try s.record(b)
-        let days = s.daily(in: DateInterval(start: date("2026-12-01 00:00"), end: date("2026-12-03 00:00")), calendar: c)
+        let days = try s.daily(in: DateInterval(start: date("2026-12-01 00:00"), end: date("2026-12-03 00:00")), calendar: c)
         #expect(days.count == 2)
         #expect(days[0].rxBytes == 100)
         #expect(days[1].rxBytes == 7)
@@ -129,8 +129,8 @@ struct AggregationTests {
         let tokyo = cal("Asia/Tokyo")
         let lDay = london.dayInterval(containing: date("2026-12-01 12:00", tz: "Europe/London"))
         let tDay = tokyo.dayInterval(containing: date("2026-12-02 12:00", tz: "Asia/Tokyo"))
-        #expect(s.daily(in: lDay, calendar: london).first?.rxBytes == 1)
-        #expect(s.daily(in: tDay, calendar: tokyo).first?.rxBytes == 1)
+        #expect(try s.daily(in: lDay, calendar: london).first?.rxBytes == 1)
+        #expect(try s.daily(in: tDay, calendar: tokyo).first?.rxBytes == 1)
     }
 
     @Test func daylightSavingDaysHaveCorrectLength() {
@@ -258,10 +258,10 @@ struct UsageEngineTests {
         e1.ingest([s("en0", 3_500)], at: t0 + 4) { _ in profile("wifi:Home") } // unflushed, lost in crash
 
         let e2 = UsageEngine()
-        e2.resume(from: store.loadCheckpoints(), bootTime: 7)
+        e2.resume(from: try store.loadCheckpoints(), bootTime: 7)
         e2.ingest([s("en0", 4_000)], at: t0 + 60) { _ in profile("wifi:Home") }
         try store.record(e2.takeBatch(bootTime: 7, at: t0 + 60))
-        let total = store.totals(in: DateInterval(start: t0 - 3_600, duration: 7_200)).rxBytes
+        let total = try store.totals(in: DateInterval(start: t0 - 3_600, duration: 7_200)).rxBytes
         #expect(total == 3_000) // 4 000 − 1 000 baseline: exact, no loss, no double count
     }
 }

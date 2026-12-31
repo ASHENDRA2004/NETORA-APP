@@ -48,6 +48,17 @@ enum StoreLog {
     }
 }
 
+/// A failed action, shown to the user as an alert in plain language.
+struct ActionError: Identifiable, Equatable {
+    let id = UUID()
+    var title: String
+    var message: String
+}
+
+enum HistoryExport: Sendable {
+    case usage, apps
+}
+
 /// Central, main-actor view model. Live values come from `MonitorService`; history comes from SQLite
 /// via background queries. Views never touch the database directly.
 @MainActor
@@ -57,6 +68,9 @@ final class AppModel: ObservableObject {
     let network = NetworkInfoService()
     let monitor: MonitorService
     @Published var storeError: String?
+    /// An edit or action that failed. Shown as an alert; the change was not made.
+    @Published var actionError: ActionError?
+    @Published private(set) var isDeletingData = false
 
     // Live
     @Published var downloadRate: Double = 0
@@ -85,10 +99,20 @@ final class AppModel: ObservableObject {
     @Published var page: DashboardPage? = .overview
     @Published var pendingReportID: String?
 
+    /// When NETORA started. The Applications page reads exact session figures from the monitor instead.
+    let sessionStart = Date()
     private var timers: [Timer] = []
     private var cancellables: Set<AnyCancellable> = []
     private var refreshInFlight = false
-    let sessionStart = Date()
+    private var refreshAgain = false
+    /// Changes when all data is deleted, so a history query that started before cannot publish old figures.
+    private var dataEpoch = 0
+    /// Background jobs that read and write history (scheduled reports, alerts, retention, "delete everything")
+    /// run one after another in this chain, never at the same time.
+    private var jobs: Task<Void, Never>?
+    private var alertsInFlight: Set<String> = []
+    private var alertsHandled: Set<String> = []
+    private var alertRetryAfter: [String: Date] = [:]
 
     init(settings: SettingsStore) {
         self.settings = settings
@@ -104,7 +128,12 @@ final class AppModel: ObservableObject {
             storeError = StoreLog.message(error) + " NETORA is using temporary storage for now, so new usage won't be kept after you quit."
         }
         store = opened
-        monitor = MonitorService(store: opened, network: network)
+        monitor = MonitorService(store: opened, network: network, config: Self.monitorConfig(settings))
+    }
+
+    private static func monitorConfig(_ settings: SettingsStore) -> MonitorConfig {
+        MonitorConfig(interval: settings.sampleInterval, perAppEnabled: settings.perAppMonitoring && NettopSampler.isAvailable,
+                      alertPrefs: settings.alertPrefs)
     }
 
     var calendar: Calendar { settings.calendar }
@@ -131,22 +160,22 @@ final class AppModel: ObservableObject {
         network.start()
         connectivity = network.state
 
-        monitor.interval = settings.sampleInterval
-        monitor.perAppEnabled = settings.perAppMonitoring && perAppAvailable
-        monitor.alertPrefs = settings.alertPrefs
-        monitor.onUpdate = { [weak self] u in self?.apply(u) }
-        monitor.onBackgroundAlert = { [weak self] alert in
-            DispatchQueue.main.async { self?.deliver(alert) }
-        }
-        monitor.start()
+        monitor.start(config: Self.monitorConfig(settings),
+                      onUpdate: { [weak self] u in self?.apply(u) },
+                      onBackgroundAlert: { [weak self] alert in self?.deliver(alert) })
 
-        settings.$sampleInterval.dropFirst().sink { [weak self] v in self?.monitor.interval = v }.store(in: &cancellables)
-        settings.$perAppMonitoring.dropFirst().sink { [weak self] v in
-            guard let self else { return }
-            self.monitor.perAppEnabled = v && self.perAppAvailable
-            if !v { self.liveApps = [] }
-        }.store(in: &cancellables)
-        settings.$alertPrefs.dropFirst().sink { [weak self] v in self?.monitor.alertPrefs = v }.store(in: &cancellables)
+        // Settings are handed to the monitor as one immutable value; the monitor applies it on its own queue.
+        let available = perAppAvailable
+        Publishers.CombineLatest3(settings.$sampleInterval, settings.$perAppMonitoring, settings.$alertPrefs)
+            .dropFirst()
+            .map { MonitorConfig(interval: $0, perAppEnabled: $1 && available, alertPrefs: $2) }
+            .removeDuplicates()
+            .sink { [weak self] config in
+                guard let self else { return }
+                self.monitor.apply(config)
+                if !config.perAppEnabled { self.liveApps = [] }
+            }
+            .store(in: &cancellables)
         settings.$unitStyle.dropFirst().sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
 
         refresh()
@@ -160,11 +189,19 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.housekeeping() }
     }
 
-    func shutdown() {
-        monitor.flushNow()
+    /// Saves pending readings before quitting, without blocking the main thread. `done` runs afterwards.
+    func shutdown(_ done: @escaping @MainActor @Sendable () -> Void) {
+        monitor.flush { saved in
+            if !saved { NSLog("NETORA: the last readings could not be saved before quitting.") }
+            done()
+        }
     }
 
     private func apply(_ u: MonitorUpdate) {
+        if u.dataWasReset {
+            history.removeAll()
+            liveApps = []
+        }
         if let s = u.sample {
             downloadRate = s.downloadRate
             uploadRate = s.uploadRate
@@ -176,7 +213,7 @@ final class AppModel: ObservableObject {
             }
         }
         session = u.session
-        interfaces = u.interfaces
+        if let i = u.interfaces { interfaces = i }
         if let apps = u.apps { liveApps = apps }
         if u.flushed { refresh() }
     }
@@ -185,11 +222,17 @@ final class AppModel: ObservableObject {
     var todayLive: Totals { today }
 
     func refresh() {
-        guard !refreshInFlight else { return }
+        guard !refreshInFlight else {
+            // Run once more when the current one finishes, so a change that was just saved is shown.
+            refreshAgain = true
+            return
+        }
         refreshInFlight = true
+        refreshAgain = false
         let store = self.store
         let cal = calendar
         let now = Date()
+        let epoch = dataEpoch
         Task.detached(priority: .utility) {
             let todayI = cal.dayInterval(containing: now)
             let weekI = cal.weekInterval(containing: now)
@@ -210,6 +253,9 @@ final class AppModel: ObservableObject {
                     heatmap: Aggregator.heatmap(rows: try store.bucketRows(in: DateInterval(start: cal.date(byAdding: .day, value: -27, to: todayI.start)!, end: todayI.end)), calendar: cal)
                 )
                 await MainActor.run {
+                    self.refreshInFlight = false
+                    // Started before "delete everything": these figures are gone, read again.
+                    guard epoch == self.dataEpoch else { self.refresh(); return }
                     self.today = result.today
                     self.week = result.week
                     self.month = result.month
@@ -220,28 +266,82 @@ final class AppModel: ObservableObject {
                     self.networks = result.networks
                     self.heatmap = result.heatmap
                     self.lastRefresh = now
-                    self.refreshInFlight = false
+                    if self.refreshAgain { self.refresh() }
                 }
             } catch {
                 // Keep the last figures that were read successfully rather than showing zeros.
                 StoreLog.failed("Refreshing usage history", error)
-                await MainActor.run { self.refreshInFlight = false }
+                await MainActor.run {
+                    self.refreshInFlight = false
+                    if self.refreshAgain || epoch != self.dataEpoch { self.refresh() }
+                }
             }
         }
     }
 
+    /// Adds a job to the serial chain and returns its task.
+    @discardableResult
+    private func enqueueJob<T: Sendable>(_ body: @escaping @Sendable () async -> T) -> Task<T, Never> {
+        let previous = jobs
+        let task = Task.detached(priority: .utility) { () -> T in
+            await previous?.value
+            return await body()
+        }
+        jobs = Task.detached(priority: .utility) { _ = await task.value }
+        return task
+    }
+
     // MARK: - Alerts & reports
 
+    /// Shows an alert once. The key is only stored after macOS accepted the notification (or NETORA decided not
+    /// to show it because notifications are off), so a failed notification is not counted as delivered.
     private func deliver(_ alert: AlertCandidate, userInfo: [String: String] = [:]) {
+        let key = alert.key
+        guard !alertsInFlight.contains(key), !alertsHandled.contains(key) else { return }
+        if let retry = alertRetryAfter[key], retry > Date() { return }
         do {
-            guard try !store.alertWasSent(alert.key) else { return }
-            try store.markAlertSent(alert.key)
+            if try store.alertWasSent(key) {
+                remember(key)
+                return
+            }
         } catch {
-            // Without a saved record the alert would repeat every minute, so it is held back until saving works.
-            StoreLog.failed("Recording the alert “\(alert.title)”", error)
+            // Without being able to check, the alert could repeat every minute, so it is held back until reading works.
+            StoreLog.failed("Checking whether a \(alert.category.rawValue) alert was already shown", error)
             return
         }
-        if settings.notificationsEnabled { NotificationService.shared.post(alert, userInfo: userInfo) }
+        guard settings.notificationsEnabled else {
+            finish(alert, .suppressed(reason: "notifications are turned off in NETORA"))
+            return
+        }
+        alertsInFlight.insert(key)
+        NotificationService.shared.post(alert, userInfo: userInfo) { [weak self] outcome in
+            guard let self else { return }
+            self.alertsInFlight.remove(key)
+            self.finish(alert, outcome)
+        }
+    }
+
+    private func finish(_ alert: AlertCandidate, _ outcome: AlertOutcome) {
+        NSLog("NETORA: %@ alert %@.", alert.category.rawValue, outcome.logLabel)
+        guard outcome.recordsKey else {
+            // Try again at the next check, but not more than once a minute.
+            if alertRetryAfter.count > 200 { alertRetryAfter.removeAll() }
+            alertRetryAfter[alert.key] = Date().addingTimeInterval(60)
+            return
+        }
+        alertRetryAfter[alert.key] = nil
+        remember(alert.key)
+        do {
+            try store.markAlertSent(alert.key)
+        } catch {
+            // It won't repeat while NETORA keeps running (remembered above), but may once after a restart.
+            StoreLog.failed("Recording that a \(alert.category.rawValue) alert was handled", error)
+        }
+    }
+
+    private func remember(_ key: String) {
+        if alertsHandled.count >= 500 { alertsHandled.removeAll() }
+        alertsHandled.insert(key)
     }
 
     func housekeeping() {
@@ -250,144 +350,166 @@ final class AppModel: ObservableObject {
         let prefs = settings.alertPrefs
         let schedule = settings.reportSchedule
         let retention = settings.retentionDays
-        let notify = settings.notificationsEnabled
-        Task.detached(priority: .utility) {
-            let now = Date()
-            var alerts: [(AlertCandidate, [String: String])] = []
-            let builder = ReportBuilder(store: store, calendar: cal)
+        enqueueJob { [weak self] in
+            let pending = AppModel.runHousekeeping(store: store, calendar: cal, prefs: prefs, schedule: schedule, retention: retention)
+            await self?.finishHousekeeping(pending)
+        }
+    }
 
-            // Reports (including any missed while asleep or closed). A report is only announced once it is saved.
-            do {
-                let since = try store.meta("firstLaunch").flatMap(Double.init).map(Date.init(timeIntervalSince1970:)) ?? now
-                for week in try ReportScheduler.dueWeeks(now: now, schedule: schedule, calendar: cal, trackingSince: since, isGenerated: store.hasReport) {
-                    let r = try builder.weekly(for: week, now: now)
-                    let json = try ReportExporter.json(r)
-                    try store.saveReport(StoredReport(id: r.id, kind: ReportKind.weekly.rawValue, periodStart: r.periodStart,
-                                                      periodEnd: r.periodEnd, generatedAt: now, json: json))
-                    if prefs.reportAlerts {
-                        alerts.append((AlertCandidate(key: "report." + r.id, title: "Weekly report ready",
-                                                      body: "You used \(ByteFormatter.string(r.totals.total)) last week."
-                                                        + (r.changeFraction.map { String(format: " %@%.0f%% vs the week before.", $0 >= 0 ? "+" : "", $0 * 100) } ?? ""),
-                                                      category: .report), ["reportID": r.id]))
-                    }
+    private func finishHousekeeping(_ pending: [(AlertCandidate, [String: String])]) {
+        for (a, info) in pending { deliver(a, userInfo: info) }
+        refresh()
+    }
+
+    /// Scheduled reports, plan alerts, unusual-usage alerts and retention. Runs in the job chain, off the main thread.
+    nonisolated private static func runHousekeeping(store: UsageStore, calendar cal: Calendar, prefs: AlertPreferences,
+                                                    schedule: ReportSchedule, retention: Int) -> [(AlertCandidate, [String: String])] {
+        let now = Date()
+        var alerts: [(AlertCandidate, [String: String])] = []
+        let builder = ReportBuilder(store: store, calendar: cal)
+
+        // Reports (including any missed while asleep or closed). A report is only announced once it is saved.
+        do {
+            let since = try store.meta("firstLaunch").flatMap(Double.init).map(Date.init(timeIntervalSince1970:)) ?? now
+            for week in try ReportScheduler.dueWeeks(now: now, schedule: schedule, calendar: cal, trackingSince: since, isGenerated: store.hasReport) {
+                let r = try builder.weekly(for: week, now: now)
+                let json = try ReportExporter.json(r)
+                try store.saveReport(StoredReport(id: r.id, kind: ReportKind.weekly.rawValue, periodStart: r.periodStart,
+                                                  periodEnd: r.periodEnd, generatedAt: now, json: json))
+                if prefs.reportAlerts {
+                    alerts.append((AlertCandidate(key: "report." + r.id, title: "Weekly report ready",
+                                                  body: "You used \(ByteFormatter.string(r.totals.total)) last week."
+                                                    + (r.changeFraction.map { String(format: " %@%.0f%% vs the week before.", $0 >= 0 ? "+" : "", $0 * 100) } ?? ""),
+                                                  category: .report), ["reportID": r.id]))
                 }
-                for month in try ReportScheduler.dueMonths(now: now, schedule: schedule, calendar: cal, trackingSince: since, isGenerated: store.hasReport) {
-                    let r = try builder.monthly(for: month, now: now)
-                    let json = try ReportExporter.json(r)
-                    try store.saveReport(StoredReport(id: r.id, kind: ReportKind.monthly.rawValue, periodStart: r.periodStart,
-                                                      periodEnd: r.periodEnd, generatedAt: now, json: json))
-                    if prefs.reportAlerts {
-                        alerts.append((AlertCandidate(key: "report." + r.id, title: "Monthly report ready",
-                                                      body: "You used \(ByteFormatter.string(r.totals.total)) last month.", category: .report), ["reportID": r.id]))
+            }
+            for month in try ReportScheduler.dueMonths(now: now, schedule: schedule, calendar: cal, trackingSince: since, isGenerated: store.hasReport) {
+                let r = try builder.monthly(for: month, now: now)
+                let json = try ReportExporter.json(r)
+                try store.saveReport(StoredReport(id: r.id, kind: ReportKind.monthly.rawValue, periodStart: r.periodStart,
+                                                  periodEnd: r.periodEnd, generatedAt: now, json: json))
+                if prefs.reportAlerts {
+                    alerts.append((AlertCandidate(key: "report." + r.id, title: "Monthly report ready",
+                                                  body: "You used \(ByteFormatter.string(r.totals.total)) last month.", category: .report), ["reportID": r.id]))
+                }
+            }
+        } catch {
+            StoreLog.failed("Generating scheduled reports", error)
+        }
+
+        // Plan alerts.
+        do {
+            let calc = PlanCalculator(store: store, calendar: cal)
+            for plan in try store.plans() where plan.isEnabled {
+                let status = try calc.status(for: plan, now: now)
+                if prefs.allowanceAlerts,
+                   let a = try AlertEngine.allowance(status: status, thresholds: AlertEngine.thresholds(global: prefs.thresholds, plan: plan),
+                                                     wasSent: store.alertWasSent) {
+                    alerts.append((a, [:]))
+                }
+                if prefs.dailyLimitAlerts, let a = AlertEngine.dailyLimit(plan: plan, todayBytes: status.todayBytes, now: now, calendar: cal) {
+                    alerts.append((a, [:]))
+                }
+                let cycleKey = "plan.cycle." + plan.id.uuidString
+                let cycleStart = String(Int(status.cycle.start.timeIntervalSince1970))
+                if let previous = try store.meta(cycleKey), previous != cycleStart, prefs.cycleResetAlerts {
+                    alerts.append((AlertEngine.cycleReset(plan: plan, cycle: status.cycle), [:]))
+                }
+                try store.setMeta(cycleKey, cycleStart)
+            }
+        } catch {
+            StoreLog.failed("Checking data plan alerts", error)
+        }
+
+        // Unusual usage vs. the previous 14 monitored days.
+        if prefs.unusualUsageAlerts {
+            do {
+                let todayI = cal.dayInterval(containing: now)
+                let past = DateInterval(start: cal.date(byAdding: .day, value: -14, to: todayI.start)!, end: todayI.start)
+                let measured = try store.daily(in: past, calendar: cal).filter { $0.monitoredSeconds > 3_600 }
+                if measured.count >= 3 {
+                    let avg = Double(measured.reduce(0) { $0 + $1.total }) / Double(measured.count)
+                    if let a = AlertEngine.unusualUsage(todayBytes: try store.totals(in: todayI).total, recentDailyAverage: avg, now: now, calendar: cal) {
+                        alerts.append((a, [:]))
                     }
                 }
             } catch {
-                StoreLog.failed("Generating scheduled reports", error)
-            }
-
-            // Plan alerts.
-            do {
-                let calc = PlanCalculator(store: store, calendar: cal)
-                for plan in try store.plans() where plan.isEnabled {
-                    let status = try calc.status(for: plan, now: now)
-                    if prefs.allowanceAlerts,
-                       let a = try AlertEngine.allowance(status: status,
-                                                         thresholds: Array(Set(prefs.thresholds + [Int(plan.warningThreshold * 100), Int(plan.criticalThreshold * 100)])),
-                                                         wasSent: store.alertWasSent) {
-                        alerts.append((a, [:]))
-                    }
-                    if prefs.dailyLimitAlerts, let a = AlertEngine.dailyLimit(plan: plan, todayBytes: status.todayBytes, now: now, calendar: cal) {
-                        alerts.append((a, [:]))
-                    }
-                    let cycleKey = "plan.cycle." + plan.id.uuidString
-                    let cycleStart = String(Int(status.cycle.start.timeIntervalSince1970))
-                    if let previous = try store.meta(cycleKey), previous != cycleStart, prefs.cycleResetAlerts {
-                        alerts.append((AlertEngine.cycleReset(plan: plan, cycle: status.cycle), [:]))
-                    }
-                    try store.setMeta(cycleKey, cycleStart)
-                }
-            } catch {
-                StoreLog.failed("Checking data plan alerts", error)
-            }
-
-            // Unusual usage vs. the previous 14 monitored days.
-            if prefs.unusualUsageAlerts {
-                do {
-                    let todayI = cal.dayInterval(containing: now)
-                    let past = DateInterval(start: cal.date(byAdding: .day, value: -14, to: todayI.start)!, end: todayI.start)
-                    let measured = try store.daily(in: past, calendar: cal).filter { $0.monitoredSeconds > 3_600 }
-                    if measured.count >= 3 {
-                        let avg = Double(measured.reduce(0) { $0 + $1.total }) / Double(measured.count)
-                        if let a = AlertEngine.unusualUsage(todayBytes: try store.totals(in: todayI).total, recentDailyAverage: avg, now: now, calendar: cal) {
-                            alerts.append((a, [:]))
-                        }
-                    }
-                } catch {
-                    StoreLog.failed("Checking for unusual usage", error)
-                }
-            }
-
-            // Retention (once a day). The last-run marker only moves after the clean-up is committed.
-            if retention > 0 {
-                do {
-                    let key = "lastPrune"
-                    let last = try store.meta(key).flatMap(Double.init) ?? 0
-                    if now.timeIntervalSince1970 - last > 86_400 {
-                        try store.prune(before: cal.date(byAdding: .day, value: -retention, to: now)!)
-                        try store.setMeta(key, String(now.timeIntervalSince1970))
-                    }
-                } catch {
-                    StoreLog.failed("Removing history older than the retention period", error)
-                }
-            }
-
-            let pending = alerts
-            await MainActor.run {
-                for (a, info) in pending {
-                    if notify || a.category == .report {
-                        self.deliver(a, userInfo: info)
-                    } else {
-                        do { try store.markAlertSent(a.key) } catch { StoreLog.failed("Recording the alert “\(a.title)”", error) }
-                    }
-                }
-                self.refresh()
+                StoreLog.failed("Checking for unusual usage", error)
             }
         }
+
+        // Retention (once a day). The last-run marker only moves after the clean-up is committed.
+        if retention > 0 {
+            do {
+                let key = "lastPrune"
+                let last = try store.meta(key).flatMap(Double.init) ?? 0
+                if now.timeIntervalSince1970 - last > 86_400 {
+                    try store.prune(before: cal.date(byAdding: .day, value: -retention, to: now)!)
+                    try store.setMeta(key, String(now.timeIntervalSince1970))
+                }
+            } catch {
+                StoreLog.failed("Removing history older than the retention period", error)
+            }
+        }
+        return alerts
     }
 
     // MARK: - Mutations
 
-    func savePlan(_ plan: DataPlan) {
+    /// Saves a plan. Returns true once it is committed; on failure the user is told and nothing changes.
+    @discardableResult
+    func savePlan(_ plan: DataPlan) -> Bool {
         do {
             try store.savePlan(plan, sort: plans.firstIndex { $0.id == plan.id } ?? plans.count)
         } catch {
-            StoreLog.failed("Saving the data plan “\(plan.name)”", error)
-            return
+            StoreLog.failed("Saving a data plan", error)
+            actionError = ActionError(title: "Couldn't save “\(plan.name)”", message: StoreLog.message(error))
+            return false
         }
         if settings.primaryPlanID.isEmpty { settings.primaryPlanID = plan.id.uuidString }
         refresh()
         housekeeping()
+        return true
     }
 
-    func deletePlan(_ plan: DataPlan) {
+    @discardableResult
+    func deletePlan(_ plan: DataPlan) -> Bool {
         do {
             try store.deletePlan(id: plan.id)
         } catch {
-            StoreLog.failed("Deleting the data plan “\(plan.name)”", error)
-            return
+            StoreLog.failed("Deleting a data plan", error)
+            actionError = ActionError(title: "Couldn't delete “\(plan.name)”", message: StoreLog.message(error))
+            return false
         }
         if settings.primaryPlanID == plan.id.uuidString { settings.primaryPlanID = "" }
         refresh()
+        return true
     }
 
-    func renameNetwork(_ id: String, to name: String) {
-        do { try store.renameNetwork(id: id, to: name) } catch { StoreLog.failed("Renaming a network", error) }
+    @discardableResult
+    func renameNetwork(_ id: String, to name: String) -> Bool {
+        do {
+            try store.renameNetwork(id: id, to: name)
+        } catch {
+            StoreLog.failed("Renaming a network", error)
+            actionError = ActionError(title: "Couldn't rename the network", message: StoreLog.message(error))
+            return false
+        }
         refresh()
+        return true
     }
 
-    func deleteNetworkProfile(_ id: String) {
-        do { try store.deleteNetworkProfile(id: id) } catch { StoreLog.failed("Removing a network profile", error) }
+    @discardableResult
+    func deleteNetworkProfile(_ id: String) -> Bool {
+        do {
+            try store.deleteNetworkProfile(id: id)
+        } catch {
+            StoreLog.failed("Removing a network profile", error)
+            actionError = ActionError(title: "Couldn't remove the network profile", message: StoreLog.message(error))
+            return false
+        }
         refresh()
+        return true
     }
 
     /// Removes the network's name from history, plans and saved reports. Returns a message for the user if it failed.
@@ -406,27 +528,64 @@ final class AppModel: ObservableObject {
         return failure
     }
 
-    func deleteAllData() {
-        monitor.flushNow()
-        do {
-            try store.deleteAllData()
-        } catch let e as UsageStoreError where e.changeWasSaved {
-            // The data was deleted; only shrinking the file did not finish.
-            StoreLog.failed("Shrinking the database after deleting everything", e)
-        } catch {
-            StoreLog.failed("Deleting all data", error)
+    /// Deletes all data. Waits for any running report or alert job, then deletes in order with sampling.
+    /// Session totals, app lists and charts are only cleared once the deletion succeeded.
+    /// Returns a message for the user if it failed.
+    func deleteAllData() async -> String? {
+        guard !isDeletingData else { return nil }
+        isDeletingData = true
+        defer { isDeletingData = false }
+        let monitor = self.monitor
+        if let error = await enqueueJob({ await monitor.deleteAllData() }).value {
             refresh()
-            return
+            return StoreLog.message(error)
         }
+        dataEpoch += 1
+        history.removeAll()
+        liveApps = []
+        session = Totals()
+        today = Totals()
+        week = Totals()
+        month = Totals()
+        weekDays = []
+        todayApps = []
+        plans = []
+        planStatuses = []
+        networks = []
+        heatmap = []
+        alertsHandled.removeAll()
+        alertRetryAfter.removeAll()
         do { try store.setMeta("firstLaunch", String(Date().timeIntervalSince1970)) } catch {
             StoreLog.failed("Recording the new tracking start date", error)
         }
-        history.removeAll()
         refresh()
+        return nil
     }
 
-    func flushAndRefresh() {
-        monitor.flushNow()
+    /// Saves pending readings, then builds the CSV off the main thread. Returns the file's data, or a message.
+    func exportCSV(_ kind: HistoryExport) async -> (data: Data?, message: String?) {
+        let saved = await monitor.flush()
+        let store = self.store
+        let result: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let csv = kind == .usage ? try store.exportUsageCSV() : try store.exportAppUsageCSV()
+                return .success(Data(csv.utf8))
+            } catch {
+                return .failure(error)
+            }
+        }.value
         refresh()
+        switch result {
+        case .success(let data):
+            return (data, saved ? nil : "The last few seconds of usage couldn't be saved yet, so they aren't in this file.")
+        case .failure(let error):
+            StoreLog.failed(kind == .usage ? "Exporting usage history" : "Exporting app history", error)
+            return (nil, StoreLog.message(error) + " Nothing was exported.")
+        }
+    }
+
+    /// Saves pending readings, then refreshes the figures. Never blocks the main thread.
+    func flushAndRefresh() {
+        monitor.flush { [weak self] _ in self?.refresh() }
     }
 }

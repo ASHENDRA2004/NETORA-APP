@@ -141,9 +141,9 @@ struct InterfaceAccountingTests {
         #expect(a.ingest([snap("en0", 100, 0)], at: t0 + 10) == nil) // baseline, nothing claimed
     }
 
-    @Test func realKernelCountersAreReadable() {
+    @Test func realKernelCountersAreReadable() throws {
         // Reads this Mac's real counters (no mock): there is always at least a loopback interface.
-        let list = InterfaceReader.read()
+        let list = try InterfaceReader.read()
         #expect(list.contains { $0.name.hasPrefix("lo") })
         #expect(InterfaceReader.bootTime() > 0)
     }

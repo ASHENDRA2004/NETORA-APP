@@ -32,6 +32,16 @@ struct DashboardView: View {
         }
         .frame(minWidth: 860, minHeight: 580)
         .preferredColorScheme(settings.appearance.colorScheme)
+        .alert(model.actionError?.title ?? "", isPresented: actionErrorShown, presenting: model.actionError) { _ in
+            Button("OK") { model.actionError = nil }
+        } message: { error in
+            Text(error.message)
+        }
+    }
+
+    /// An edit that failed to save (plans, network names, profiles) is reported here, in plain language.
+    private var actionErrorShown: Binding<Bool> {
+        Binding(get: { model.actionError != nil }, set: { if !$0 { model.actionError = nil } })
     }
 
     private var sidebarFooter: some View {

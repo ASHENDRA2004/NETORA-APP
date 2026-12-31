@@ -35,6 +35,18 @@ public struct AlertPreferences: Codable, Equatable, Sendable {
 }
 
 public enum AlertEngine {
+    /// A plan threshold stored as a fraction (0.57) as the whole percentage the user picked (57).
+    /// Rounds to the nearest whole number: 0.57 × 100 is 56.99999… in floating point and must not become 56.
+    public static func wholePercent(_ fraction: Double) -> Int {
+        guard fraction.isFinite else { return 0 }
+        return Int((min(max(fraction, 0), 10) * 100).rounded())
+    }
+
+    /// The thresholds to check for a plan: the global ones plus the plan's warning and critical levels.
+    public static func thresholds(global: [Int], plan: DataPlan) -> [Int] {
+        Array(Set(global + [wholePercent(plan.warningThreshold), wholePercent(plan.criticalThreshold)])).sorted()
+    }
+
     static func dayKey(_ date: Date, _ calendar: Calendar) -> String {
         let c = calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d%02d%02d", c.year!, c.month!, c.day!)
@@ -97,6 +109,12 @@ public struct SustainedRateTracker {
     private var since: [String: Date] = [:]
     public init() {}
 
+    /// Apps currently above the threshold.
+    public var trackedIDs: Set<String> { Set(since.keys) }
+
+    /// Forgets every timer (after a gap or when monitoring restarts: "sustained" needs continuous evidence).
+    public mutating func reset() { since.removeAll() }
+
     /// Returns seconds the app has continuously exceeded `threshold`.
     public mutating func update(appID: String, rate: Double, threshold: Double, now: Date) -> Double {
         if rate >= threshold {
@@ -106,5 +124,34 @@ public struct SustainedRateTracker {
         }
         since[appID] = nil
         return 0
+    }
+}
+
+/// What happened to an alert NETORA wanted to show.
+public enum AlertOutcome: Equatable, Sendable {
+    /// Not shown on purpose (notifications are off in NETORA, or macOS doesn't allow them). Recorded as handled,
+    /// so it is not replayed later when notifications are turned back on.
+    case suppressed(reason: String)
+    /// macOS accepted the notification. Recorded as sent.
+    case queued
+    /// macOS refused it for another reason. Not recorded, so it is tried again at the next check while it still
+    /// applies (alert keys are per cycle, day or hour, so an out-of-date alert is never tried again).
+    case failed(detail: String)
+
+    /// Whether the alert's key should be stored so it is never shown again.
+    public var recordsKey: Bool {
+        switch self {
+        case .suppressed, .queued: return true
+        case .failed: return false
+        }
+    }
+
+    /// For the log. Never includes the alert's text, which can contain plan, network or app names.
+    public var logLabel: String {
+        switch self {
+        case .suppressed(let reason): return "suppressed (\(reason))"
+        case .queued: return "queued"
+        case .failed(let detail): return "failed (\(detail))"
+        }
     }
 }

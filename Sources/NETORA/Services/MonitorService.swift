@@ -1,16 +1,9 @@
 import AppKit
 import NetoraCore
 
-struct LiveAppActivity: Identifiable, Equatable {
-    var app: AppIdentity
-    var downloadRate: Double
-    var uploadRate: Double
-    var sessionRx: UInt64
-    var sessionTx: UInt64
-    var id: String { app.id }
-}
+typealias LiveAppActivity = LiveAppRate
 
-struct InterfaceStatus: Identifiable, Equatable {
+struct InterfaceStatus: Identifiable, Equatable, Sendable {
     var name: String
     var displayName: String
     var role: InterfaceRole
@@ -20,55 +13,78 @@ struct InterfaceStatus: Identifiable, Equatable {
     var id: String { name }
 }
 
-struct MonitorUpdate {
-    var sample: LiveSample?
-    var session: Totals
-    var interfaces: [InterfaceStatus]
-    var apps: [LiveAppActivity]?
-    var flushed: Bool
+/// Monitoring settings. The main thread builds a new value whenever a setting changes and hands it to the
+/// monitor queue, which is the only place it is read. Nothing is shared between the two threads.
+struct MonitorConfig: Equatable, Sendable {
+    var interval: TimeInterval = 2
+    var perAppEnabled = true
+    var flushInterval: TimeInterval = 30
+    var alertPrefs = AlertPreferences()
 }
 
-/// Owns the sampling loop. Runs entirely on a private utility queue with a coalescing timer
-/// (leeway lets macOS batch wake-ups for energy efficiency). Never touches the main thread except
-/// to publish a compact update.
+struct MonitorUpdate: Sendable {
+    /// nil when there is no new interface reading (the read failed, or this update is about apps only).
+    var sample: LiveSample?
+    var session: Totals
+    /// nil when the interfaces could not be read: keep showing the previous list.
+    var interfaces: [InterfaceStatus]?
+    var apps: [LiveAppActivity]?
+    /// True when pending readings were committed to the database.
+    var flushed: Bool
+    /// True right after "delete everything" succeeded: live charts and session totals start again.
+    var dataWasReset = false
+}
+
+/// Usage measured since launch, from memory (not rounded to 15-minute buckets).
+struct SessionSnapshot: Sendable {
+    var start: Date
+    var totals: Totals
+    var apps: [AppUsage]
+}
+
+/// Owns the sampling loop. All mutable state below is used only on `queue`, a private utility queue with a
+/// coalescing timer (leeway lets macOS batch wake-ups for energy efficiency). nettop runs on its own queue, so a
+/// slow nettop never holds up the interface counters, database writes or anything waiting for them. The main
+/// thread never waits for either queue: it sends work with `async` and gets results back on the main queue.
 final class MonitorService: @unchecked Sendable {
     let store: UsageStore
     let network: NetworkInfoService
     private let queue = DispatchQueue(label: "app.netora.monitor", qos: .utility)
+    private let samplerQueue = DispatchQueue(label: "app.netora.nettop", qos: .utility)
     private var timer: DispatchSourceTimer?
     private let engine = UsageEngine()
-    private let processes = ProcessAccountant()
+    private let apps: AppActivityTracker
     private let resolver = ProcessResolver()
     private let bootTime = InterfaceReader.bootTime()
-    private var lastFlush = Date()
-    private var lastAppSample = Date.distantPast
+    private var config: MonitorConfig
+    private var flushSchedule: FlushSchedule
+    private var generation: UInt64 = 0
+    private var started = false
+    private var appSampleInFlight = false
     private var lastNetworkIDs: [String: String] = [:]
-    private var appSession: [String: (app: AppIdentity, rx: UInt64, tx: UInt64)] = [:]
-    private var lastLiveApps: [LiveAppActivity] = []
-    private var bgTracker = SustainedRateTracker()
+    private var frontmostBundlePath: String?
+    private var sessionStart = Date()
+    private var interfaceReadFailures = 0
+    private var appSampleFailures = 0
+    private var onUpdate: (@MainActor @Sendable (MonitorUpdate) -> Void)?
+    private var onBackgroundAlert: (@MainActor @Sendable (AlertCandidate) -> Void)?
 
-    var interval: TimeInterval = 2 { didSet { queue.async { self.reschedule() } } }
-    var perAppEnabled = true
-    var flushInterval: TimeInterval = 30
-    var alertPrefs = AlertPreferences()
-    var onUpdate: ((MonitorUpdate) -> Void)?
-    var onBackgroundAlert: ((AlertCandidate) -> Void)?
-    private(set) var sessionStart = Date()
-    private let frontLock = NSLock()
-    private var _frontmost: String?
-    /// Updated from the main thread on app activation; read on the monitor queue (never blocks on main).
-    var frontmostBundlePath: String? {
-        get { frontLock.lock(); defer { frontLock.unlock() }; return _frontmost }
-        set { frontLock.lock(); _frontmost = newValue; frontLock.unlock() }
-    }
-
-    init(store: UsageStore, network: NetworkInfoService) {
+    init(store: UsageStore, network: NetworkInfoService, config: MonitorConfig = MonitorConfig()) {
         self.store = store
         self.network = network
+        self.config = config
+        apps = AppActivityTracker(enabled: config.perAppEnabled)
+        flushSchedule = FlushSchedule(interval: config.flushInterval, startingAt: Date())
     }
 
-    func start() {
+    func start(config: MonitorConfig, onUpdate: @escaping @MainActor @Sendable (MonitorUpdate) -> Void,
+               onBackgroundAlert: @escaping @MainActor @Sendable (AlertCandidate) -> Void) {
         queue.async {
+            self.onUpdate = onUpdate
+            self.onBackgroundAlert = onBackgroundAlert
+            self.generation = self.store.dataGeneration
+            self.sessionStart = Date()
+            self.applyOnQueue(config)
             let checkpoints: [CounterCheckpoint]
             do {
                 checkpoints = try self.store.loadCheckpoints()
@@ -80,15 +96,46 @@ final class MonitorService: @unchecked Sendable {
             let resumed = self.engine.resume(from: checkpoints, bootTime: self.bootTime)
             if !resumed {
                 // First run of this boot: baseline now. Anything before cannot be measured, and is not claimed.
-                _ = self.engine.ingest(InterfaceReader.read(), at: Date()) { _ in nil }
+                // If the read fails, the first tick that reads successfully becomes the baseline instead.
+                do {
+                    _ = self.engine.ingest(try InterfaceReader.read(), at: Date()) { _ in nil }
+                } catch {
+                    self.noteInterfaceReadFailure(error)
+                }
             }
+            self.started = true
             self.reschedule()
             self.tick()
         }
     }
 
+    /// Applies new settings on the monitor queue.
+    func apply(_ newConfig: MonitorConfig) {
+        queue.async { self.applyOnQueue(newConfig) }
+    }
+
+    func setFrontmostBundlePath(_ path: String?) {
+        queue.async { self.frontmostBundlePath = path }
+    }
+
+    private func applyOnQueue(_ newConfig: MonitorConfig) {
+        let old = config
+        config = newConfig
+        apps.configure(sampleInterval: newConfig.interval)
+        flushSchedule.interval = newConfig.flushInterval
+        // Turning per-app monitoring off or on resets baselines, timing and alert timers and starts a new epoch,
+        // so a nettop sample still running from before the change is thrown away when it returns.
+        apps.setEnabled(newConfig.perAppEnabled)
+        if old.perAppEnabled != newConfig.perAppEnabled {
+            publish(MonitorUpdate(sample: nil, session: engine.session, interfaces: nil,
+                                  apps: newConfig.perAppEnabled ? apps.liveRows() : [], flushed: false))
+        }
+        if started, old.interval != newConfig.interval { reschedule() }
+    }
+
     private func reschedule() {
         timer?.cancel()
+        let interval = config.interval
         let t = DispatchSource.makeTimerSource(queue: queue)
         let leeway = DispatchTimeInterval.milliseconds(Int(interval * 100))
         t.schedule(deadline: .now() + interval, repeating: interval, leeway: leeway)
@@ -100,17 +147,18 @@ final class MonitorService: @unchecked Sendable {
 
     // MARK: - Lifecycle events
 
+    /// Takes a last reading and saves it. Doesn't block the caller; macOS gives apps time after this notice.
     func willSleep() {
-        queue.sync {
+        queue.async {
             self.tick()
-            self.flush()
+            _ = self.flushOnQueue(at: Date())
         }
     }
 
     func didWake() {
         queue.async {
             self.engine.accountant.markDiscontinuity()
-            self.processes.reset()
+            self.apps.resetBaselines()
             self.tick()
         }
     }
@@ -120,14 +168,96 @@ final class MonitorService: @unchecked Sendable {
         queue.async { self.tick() }
     }
 
-    func flushNow() { queue.sync { self.flush() } }
+    /// Saves pending readings. `done` runs on the main queue with true if they were committed.
+    func flush(_ done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async {
+            let saved = self.flushOnQueue(at: Date())
+            DispatchQueue.main.async { done(saved) }
+        }
+    }
+
+    func flush() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.flushOnQueue(at: Date())) }
+        }
+    }
+
+    func sessionSnapshot() async -> SessionSnapshot {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: SessionSnapshot(start: self.sessionStart, totals: self.engine.session,
+                                                               apps: self.apps.sessionUsage()))
+            }
+        }
+    }
+
+    /// Deletes all stored data, in order with sampling (it runs on the monitor queue, between two readings).
+    /// Readings not yet saved are only thrown away once the deletion succeeded; if it fails, nothing in memory
+    /// changes and they are saved as usual. Returns nil on success, otherwise the error.
+    func deleteAllData() async -> Error? {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.deleteAllOnQueue()) }
+        }
+    }
+
+    private func deleteAllOnQueue() -> Error? {
+        let now = Date()
+        // Take a reading first, so traffic up to this moment belongs to the data being deleted.
+        _ = ingestInterfaces(at: now)
+        do {
+            do {
+                generation = try store.deleteAllData()
+            } catch let e as UsageStoreError where e.changeWasSaved {
+                // The data was deleted; only shrinking the file did not finish.
+                StoreLog.failed("Shrinking the database after deleting everything", e)
+                generation = store.dataGeneration
+            }
+        } catch {
+            StoreLog.failed("Deleting all data", error)
+            return error
+        }
+        engine.discardPending()
+        engine.resetSession()
+        apps.resetSession()
+        sessionStart = now
+        flushSchedule.succeeded(at: now)
+        publish(MonitorUpdate(sample: nil, session: engine.session, interfaces: nil, apps: [], flushed: false, dataWasReset: true))
+        return nil
+    }
 
     // MARK: - Sampling
 
     private func tick() {
         let now = Date()
+        let reading = ingestInterfaces(at: now)
+
+        var liveApps: [LiveAppActivity]?
+        if apps.expireStaleRates(at: now) { liveApps = apps.liveRows() }
+        startAppSampleIfDue(at: now)
+
+        var flushed = false
+        if flushSchedule.isDue(at: now) { flushed = flushOnQueue(at: now) }
+
+        publish(MonitorUpdate(sample: reading?.sample, session: engine.session, interfaces: reading?.statuses,
+                              apps: liveApps, flushed: flushed))
+    }
+
+    /// Reads the interface counters. Returns nil if the read failed: the failed interval is then not credited
+    /// as monitored time, and the next good reading measures everything since the last good one.
+    private func ingestInterfaces(at now: Date) -> (sample: LiveSample?, statuses: [InterfaceStatus])? {
         network.refreshWiFi()
-        let snaps = InterfaceReader.read()
+        let snaps: [InterfaceSnapshot]
+        do {
+            snaps = try InterfaceReader.read()
+        } catch {
+            engine.accountant.noteFailedRead()
+            noteInterfaceReadFailure(error)
+            return nil
+        }
+        if interfaceReadFailures > 0 {
+            NSLog("NETORA: reading the network counters works again after %d failed attempts.", interfaceReadFailures)
+            interfaceReadFailures = 0
+        }
 
         let sample = engine.ingest(snaps, at: now) { [self] bsd in
             let profile = network.profile(forInterface: bsd, at: now)
@@ -139,17 +269,6 @@ final class MonitorService: @unchecked Sendable {
             return profile
         }
 
-        var apps: [LiveAppActivity]?
-        if perAppEnabled, now.timeIntervalSince(lastAppSample) >= max(interval, 2) - 0.05 {
-            apps = sampleApps(at: now)
-        }
-
-        var flushed = false
-        if now.timeIntervalSince(lastFlush) >= flushInterval {
-            flush()
-            flushed = true
-        }
-
         let state = network.state
         let statuses = snaps
             .filter { $0.role == .physical || ($0.role == .tunnel && $0.isUp && (sample?.perInterface[$0.name].map { $0.rx + $0.tx > 0 } ?? false)) }
@@ -158,64 +277,85 @@ final class MonitorService: @unchecked Sendable {
                 InterfaceStatus(name: s.name, displayName: state.interfaceDisplayNames[s.name] ?? s.name, role: s.role, isUp: s.isUp,
                                 downloadRate: sample?.perInterface[s.name]?.rx ?? 0, uploadRate: sample?.perInterface[s.name]?.tx ?? 0)
             }
-        let update = MonitorUpdate(sample: sample, session: engine.session, interfaces: statuses, apps: apps, flushed: flushed)
-        DispatchQueue.main.async { self.onUpdate?(update) }
+        return (sample, statuses)
     }
 
-    private func sampleApps(at now: Date) -> [LiveAppActivity]? {
-        let elapsed = lastAppSample == .distantPast ? 0 : now.timeIntervalSince(lastAppSample)
-        lastAppSample = now
-        guard let rows = NettopSampler.sample() else { return nil }
-        let deltas = processes.ingest(rows, at: now) { [resolver] pid in resolver.startTime(of: pid) }
+    private func noteInterfaceReadFailure(_ error: Error) {
+        interfaceReadFailures += 1
+        // Log the first failure and then every few minutes, not every tick.
+        guard interfaceReadFailures == 1 || interfaceReadFailures % 100 == 0 else { return }
+        let detail = (error as? InterfaceReader.ReadError)?.technicalDetail ?? "\(error)"
+        NSLog("NETORA: reading the network counters failed (%d in a row). This time is not counted as monitored. [%@]",
+              interfaceReadFailures, detail)
+    }
 
-        var grouped: [String: (app: AppIdentity, rx: UInt64, tx: UInt64)] = [:]
-        for d in deltas {
-            let app = resolver.identity(pid: d.pid, name: d.name)
-            var g = grouped[app.id] ?? (app, 0, 0)
-            g.rx += d.rxBytes
-            g.tx += d.txBytes
-            grouped[app.id] = g
+    private func startAppSampleIfDue(at now: Date) {
+        guard !appSampleInFlight, apps.isDue(at: now, interval: config.interval) else { return }
+        let epoch = apps.beginAttempt(at: now)
+        appSampleInFlight = true
+        samplerQueue.async {
+            let result = NettopSampler.sample()
+            let finished = Date()
+            self.queue.async { self.finishAppSample(result, epoch: epoch, at: finished) }
         }
-        engine.addApps(grouped.values.map { ($0.app, $0.rx, $0.tx) }, at: now)
+    }
 
-        for (id, g) in grouped {
-            var s = appSession[id] ?? (g.app, 0, 0)
-            s.rx += g.rx
-            s.tx += g.tx
-            appSession[id] = s
-        }
-
-        let frontmost = frontmostBundlePath
-        var live: [LiveAppActivity] = []
-        for (id, s) in appSession {
-            let g = grouped[id]
-            let rxRate = elapsed > 0 ? Double(g?.rx ?? 0) / elapsed : 0
-            let txRate = elapsed > 0 ? Double(g?.tx ?? 0) / elapsed : 0
-            live.append(LiveAppActivity(app: s.app, downloadRate: rxRate, uploadRate: txRate, sessionRx: s.rx, sessionTx: s.tx))
-
-            if alertPrefs.backgroundDownloadAlerts {
-                let isFront = s.app.bundlePath != nil && s.app.bundlePath == frontmost
-                let sustained = bgTracker.update(appID: id, rate: isFront ? 0 : rxRate,
-                                                 threshold: alertPrefs.backgroundRateBytesPerSecond, now: now)
-                if let alert = AlertEngine.backgroundDownload(appID: id, appName: s.app.displayName, sustainedSeconds: sustained,
-                                                              rate: rxRate, prefs: alertPrefs, now: now) {
-                    onBackgroundAlert?(alert)
-                }
+    private func finishAppSample(_ result: Result<[ProcessCounter], NettopSampler.SampleError>, epoch: UInt64, at time: Date) {
+        appSampleInFlight = false
+        switch result {
+        case .failure(let error):
+            guard apps.recordFailure(epoch: epoch) else { return }
+            appSampleFailures += 1
+            if appSampleFailures == 1 || appSampleFailures % 100 == 0 {
+                NSLog("NETORA: per-app sample failed (%d in a row): %@", appSampleFailures, error.description)
+            }
+        case .success(let rows):
+            let resolver = self.resolver
+            guard let outcome = apps.ingest(rows, epoch: epoch, at: time,
+                                            startTimeOf: { resolver.startTime(of: $0) },
+                                            identify: { resolver.identity(pid: $0, name: $1) },
+                                            frontmostBundlePath: frontmostBundlePath, alertPrefs: config.alertPrefs) else {
+                return // started before monitoring was switched off/on, the Mac slept, or data was deleted
+            }
+            if appSampleFailures > 0 {
+                NSLog("NETORA: per-app sampling works again after %d failed attempts.", appSampleFailures)
+                appSampleFailures = 0
+            }
+            engine.addApps(outcome.deltas, from: outcome.spansGap ? nil : outcome.intervalStart, to: outcome.intervalEnd)
+            publish(MonitorUpdate(sample: nil, session: engine.session, interfaces: nil, apps: outcome.live, flushed: false))
+            if let handler = onBackgroundAlert {
+                for alert in outcome.alerts { DispatchQueue.main.async { handler(alert) } }
             }
         }
-        live.sort { ($0.downloadRate + $0.uploadRate, $0.sessionRx + $0.sessionTx) > ($1.downloadRate + $1.uploadRate, $1.sessionRx + $1.sessionTx) }
-        lastLiveApps = Array(live.prefix(60))
-        return lastLiveApps
     }
 
-    private func flush() {
-        lastFlush = Date()
-        let batch = engine.takeBatch(bootTime: bootTime, at: Date())
+    /// Writes pending readings. Success markers only move after the write committed; on failure the readings
+    /// stay pending and the write is retried with backoff.
+    private func flushOnQueue(at now: Date) -> Bool {
+        let batch = engine.takeBatch(bootTime: bootTime, at: now)
         do {
-            try store.record(batch)
+            try store.record(batch, expectedGeneration: generation)
+            if flushSchedule.consecutiveFailures > 0 {
+                NSLog("NETORA: saving usage works again after %d failed attempts.", flushSchedule.consecutiveFailures)
+            }
+            flushSchedule.succeeded(at: now)
+            return true
+        } catch let e as UsageStoreError where e == .batchFromBeforeDeletion {
+            // Collected before the data was deleted: it must never be written back.
+            NSLog("NETORA: discarded readings collected before all data was deleted.")
+            generation = store.dataGeneration
+            flushSchedule.succeeded(at: now)
+            return false
         } catch {
-            NSLog("NETORA: database write failed, will retry: \(error)")
+            StoreLog.failed("Saving the latest usage readings", error)
             engine.restore(batch)
+            flushSchedule.failed(at: now)
+            return false
         }
+    }
+
+    private func publish(_ update: MonitorUpdate) {
+        guard let handler = onUpdate else { return }
+        DispatchQueue.main.async { handler(update) }
     }
 }

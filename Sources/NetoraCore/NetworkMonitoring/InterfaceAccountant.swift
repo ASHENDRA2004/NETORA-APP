@@ -20,6 +20,10 @@ public struct AccountingResult: Equatable, Sendable {
     /// (app restart within the same boot, sleep/wake, missed samples). The bytes are real
     /// OS-measured traffic, but *when* and *on which network* they happened is approximate.
     public var isDiscontinuous: Bool
+    /// True when at least one reading between the previous good reading and this one failed. The bytes are exact
+    /// (the counters are cumulative) and `elapsed` runs from the last good reading, but NETORA did not watch this
+    /// interval sample by sample, so it is not credited as monitored time.
+    public var spansFailedRead: Bool = false
     /// Interfaces whose delta was rejected as physically implausible.
     public var rejected: [String]
 
@@ -41,6 +45,7 @@ public final class InterfaceAccountant {
     public private(set) var previous: [String: InterfaceSnapshot] = [:]
     public private(set) var lastSampleTime: Date?
     private var pendingDiscontinuity = false
+    private var pendingFailedRead = false
     private let plausibility: PlausibilityGuard
     /// Elapsed time above which a sample is considered to span a gap.
     public var gapThreshold: TimeInterval
@@ -54,6 +59,12 @@ public final class InterfaceAccountant {
 
     /// Call on sleep/wake or any event after which the next delta must be flagged approximate.
     public func markDiscontinuity() { pendingDiscontinuity = true }
+
+    /// Call when reading the counters failed. The previous good reading stays the baseline, so the next good
+    /// reading measures everything since then and its rate is spread over the whole time since then.
+    public func noteFailedRead() {
+        if lastSampleTime != nil { pendingFailedRead = true }
+    }
 
     /// Restores counters persisted by a previous run. Only valid within the same kernel boot:
     /// after a reboot counters restart from zero and the traffic in between cannot be measured.
@@ -120,8 +131,10 @@ public final class InterfaceAccountant {
         }
 
         let discontinuous = pendingDiscontinuity || elapsed > gapThreshold
+        let failedRead = pendingFailedRead
         pendingDiscontinuity = false
+        pendingFailedRead = false
         return AccountingResult(timestamp: now, elapsed: elapsed, interfaces: deltas,
-                                isDiscontinuous: discontinuous, rejected: rejected)
+                                isDiscontinuous: discontinuous, spansFailedRead: failedRead, rejected: rejected)
     }
 }

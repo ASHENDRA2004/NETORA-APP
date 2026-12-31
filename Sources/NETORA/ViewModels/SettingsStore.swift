@@ -59,12 +59,23 @@ final class SettingsStore: ObservableObject {
     }
 
     private func save<T: Encodable>(_ v: T, _ key: String) {
-        if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: key) }
+        do {
+            d.set(try JSONEncoder().encode(v), forKey: key)
+        } catch {
+            // The previous saved value stays in place; the new one applies until NETORA quits.
+            NSLog("NETORA: saving the setting %@ failed: %@", key, "\(error)")
+        }
     }
 
+    /// nil if the setting was never saved, or if what was saved can't be read (then the default is used and logged).
     private static func load<T: Decodable>(_ key: String) -> T? {
         guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(T.self, from: data)
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            NSLog("NETORA: the saved setting %@ couldn't be read, so the default is used: %@", key, "\(error)")
+            return nil
+        }
     }
 
     var calendar: Calendar { .netora(timeZone: .current, firstWeekday: 2) }

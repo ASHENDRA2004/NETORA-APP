@@ -60,7 +60,12 @@ public final class UsageEngine {
     }
 
     func apply(_ result: AccountingResult, networkFor: (String) -> NetworkProfile?) {
-        let bucket = TimeBucket.start(for: result.timestamp)
+        // A continuous interval is shared between the buckets it overlaps in proportion to time. Traffic that
+        // spans a gap has no reliable timing: it stays in the bucket where it was measured, flagged approximate.
+        let segments = result.isDiscontinuous
+            ? [BucketSplit.Segment(bucket: TimeBucket.start(for: result.timestamp), seconds: result.elapsed)]
+            : BucketSplit.segments(from: result.timestamp.addingTimeInterval(-result.elapsed), to: result.timestamp)
+        let weights = segments.map(\.seconds)
         var seen: [String: NetworkProfile] = [:]
         for d in result.interfaces where d.role.isCounted {
             let bytes = d.rxBytes + d.txBytes
@@ -71,14 +76,19 @@ public final class UsageEngine {
                 networkID = profile.id
                 seen[profile.id] = profile
             }
-            batch.add(UsageBucket(bucket: bucket, networkID: networkID, rxBytes: d.rxBytes, txBytes: d.txBytes,
-                                  approximateBytes: result.isDiscontinuous ? bytes : 0))
+            let rx = BucketSplit.shares(of: d.rxBytes, weights: weights)
+            let tx = BucketSplit.shares(of: d.txBytes, weights: weights)
+            for (i, segment) in segments.enumerated() where rx[i] + tx[i] > 0 {
+                batch.add(UsageBucket(bucket: segment.bucket, networkID: networkID, rxBytes: rx[i], txBytes: tx[i],
+                                      approximateBytes: result.isDiscontinuous ? rx[i] + tx[i] : 0))
+            }
         }
         for p in seen.values {
             if let i = batch.networks.firstIndex(where: { $0.id == p.id }) { batch.networks[i].lastSeen = p.lastSeen }
             else { batch.networks.append(p) }
         }
-        if !result.isDiscontinuous {
+        // Only time NETORA actually watched counts as monitored: not gaps, and not intervals with a failed reading.
+        if !result.isDiscontinuous && !result.spansFailedRead {
             addCoverage(end: result.timestamp, seconds: result.elapsed)
         }
         if excludeNextFromSession {
@@ -91,22 +101,45 @@ public final class UsageEngine {
 
     /// Credits monitored time to the bucket(s) the interval [end − seconds, end] overlaps.
     func addCoverage(end: Date, seconds: TimeInterval) {
-        var remaining = seconds
-        var cursorEnd = end.timeIntervalSince1970
-        while remaining > 0.0001 {
-            let bucket = TimeBucket.start(for: Date(timeIntervalSince1970: cursorEnd - 0.0001))
-            let inBucket = min(remaining, cursorEnd - Double(bucket))
-            batch.addCoverage(bucket: bucket, seconds: Int(inBucket.rounded()))
-            remaining -= inBucket
-            cursorEnd = Double(bucket)
+        for segment in BucketSplit.segments(from: end.addingTimeInterval(-seconds), to: end) {
+            let whole = Int(segment.seconds.rounded())
+            if whole > 0 { batch.addCoverage(bucket: segment.bucket, seconds: whole) }
+        }
+    }
+
+    /// Adds per-app deltas measured over `[start, end]`. A short interval is split across buckets like interface
+    /// traffic; without a start (first reading) or across a gap the bytes go to the bucket of `end`.
+    public func addApps(_ deltas: [(app: AppIdentity, rx: UInt64, tx: UInt64)], from start: Date?, to end: Date) {
+        let segments: [BucketSplit.Segment]
+        if let start, end.timeIntervalSince(start) <= accountant.gapThreshold {
+            segments = BucketSplit.segments(from: start, to: end)
+        } else {
+            segments = [BucketSplit.Segment(bucket: TimeBucket.start(for: end), seconds: 0)]
+        }
+        let weights = segments.map(\.seconds)
+        for d in deltas where d.rx + d.tx > 0 {
+            let rx = BucketSplit.shares(of: d.rx, weights: weights)
+            let tx = BucketSplit.shares(of: d.tx, weights: weights)
+            for (i, segment) in segments.enumerated() where rx[i] + tx[i] > 0 {
+                batch.add(AppBucket(bucket: segment.bucket, app: d.app, rxBytes: rx[i], txBytes: tx[i]))
+            }
         }
     }
 
     public func addApps(_ deltas: [(app: AppIdentity, rx: UInt64, tx: UInt64)], at now: Date) {
-        let bucket = TimeBucket.start(for: now)
-        for d in deltas where d.rx + d.tx > 0 {
-            batch.add(AppBucket(bucket: bucket, app: d.app, rxBytes: d.rx, txBytes: d.tx))
-        }
+        addApps(deltas, from: nil, to: now)
+    }
+
+    /// Drops readings not yet written (after "delete everything" succeeded). Counter baselines are kept, so
+    /// only traffic from now on is counted.
+    public func discardPending() {
+        batch = UsageBatch()
+    }
+
+    /// Starts a new session total (after "delete everything").
+    public func resetSession() {
+        session = Totals()
+        excludeNextFromSession = false
     }
 
     /// Hands over the pending batch with current counter checkpoints, and starts a new one.

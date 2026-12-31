@@ -7,14 +7,36 @@ import Darwin
 public enum InterfaceReader {
     private static let rtmIfInfo2: UInt8 = 0x12 // RTM_IFINFO2
 
-    public static func read() -> [InterfaceSnapshot] {
+    /// The kernel did not answer. This is different from "no interfaces": the traffic since the last good
+    /// reading is still on the counters and will be counted by the next reading that works.
+    public struct ReadError: Error, LocalizedError, Equatable, Sendable {
+        public var step: String
+        public var errno: Int32
+        public var errorDescription: String? { "NETORA couldn't read the network counters from macOS." }
+        public var technicalDetail: String { "sysctl NET_RT_IFLIST2 (\(step)) failed: \(String(cString: strerror(errno)))" }
+    }
+
+    /// Reads every interface's counters. Throws if the kernel couldn't be read; an empty array means the
+    /// kernel really listed no interfaces.
+    public static func read() throws -> [InterfaceSnapshot] {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+        var buffer: [UInt8] = []
         var length = 0
-        guard sysctl(&mib, UInt32(mib.count), nil, &length, nil, 0) == 0, length > 0 else { return [] }
-        // Interfaces can appear between the two calls; leave headroom.
-        length += 4096
-        var buffer = [UInt8](repeating: 0, count: length)
-        guard sysctl(&mib, UInt32(mib.count), &buffer, &length, nil, 0) == 0 else { return [] }
+        // Interfaces can appear between the size query and the read (ENOMEM); ask again a few times.
+        var attempt = 0
+        while true {
+            attempt += 1
+            length = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &length, nil, 0) == 0 else {
+                throw ReadError(step: "size", errno: Darwin.errno)
+            }
+            guard length > 0 else { return [] }
+            length += 4096
+            buffer = [UInt8](repeating: 0, count: length)
+            if sysctl(&mib, UInt32(mib.count), &buffer, &length, nil, 0) == 0 { break }
+            let code = Darwin.errno
+            if code != ENOMEM || attempt >= 3 { throw ReadError(step: "read", errno: code) }
+        }
 
         var result: [InterfaceSnapshot] = []
         buffer.withUnsafeBytes { raw in

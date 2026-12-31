@@ -16,9 +16,29 @@ enum NettopSampler {
 
     static var isAvailable: Bool { FileManager.default.isExecutableFile(atPath: path) }
 
-    /// One-shot snapshot (`-L 1`). Takes ~20 ms. Returns nil if nettop failed.
-    static func sample(timeout: TimeInterval = 5) -> [ProcessCounter]? {
-        guard isAvailable else { return nil }
+    enum SampleError: Error, CustomStringConvertible {
+        case unavailable
+        case launchFailed(String)
+        case timedOut
+        case didNotExit
+        case failed(status: Int32, signalled: Bool)
+
+        var description: String {
+            switch self {
+            case .unavailable: return "nettop is not installed"
+            case .launchFailed(let d): return "nettop could not start: \(d)"
+            case .timedOut: return "nettop did not answer in time and was stopped"
+            case .didNotExit: return "nettop did not exit after being stopped"
+            case .failed(let status, let signalled): return signalled ? "nettop was stopped by signal \(status)" : "nettop exited with status \(status)"
+            }
+        }
+    }
+
+    /// One-shot snapshot (`-L 1`), normally ~20 ms. Blocks the calling queue, so call it from a dedicated queue —
+    /// never from the main thread or the monitor queue. Every wait is bounded: after `timeout` nettop is asked to
+    /// stop, and if it still runs `killAfter` seconds later it is killed.
+    static func sample(timeout: TimeInterval = 5, killAfter: TimeInterval = 2) -> Result<[ProcessCounter], SampleError> {
+        guard isAvailable else { return .failure(.unavailable) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = ["-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out", "-t", "wifi", "-t", "wired"]
@@ -26,22 +46,35 @@ enum NettopSampler {
         process.standardOutput = out
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let deadline = DispatchTime.now() + timeout
-        let group = DispatchGroup()
-        group.enter()
-        var data = Data()
-        DispatchQueue.global(qos: .utility).async {
-            data = out.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        if group.wait(timeout: deadline) == .timedOut {
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        do { try process.run() } catch { return .failure(.launchFailed(error.localizedDescription)) }
+
+        // Watchdog: reading below only returns once nettop closes its output, so stop it if it hangs.
+        let watchdog = DispatchWorkItem {
+            guard process.isRunning else { return }
             process.terminate()
-            return nil
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + killAfter) {
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            }
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        return NettopParser.parse(String(decoding: data, as: UTF8.self))
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        watchdog.cancel()
+
+        // nettop has closed its output; give it a bounded time to exit, then stop it.
+        if exited.wait(timeout: .now() + killAfter) == .timedOut {
+            process.terminate()
+            if exited.wait(timeout: .now() + killAfter) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                if exited.wait(timeout: .now() + killAfter) == .timedOut { return .failure(.didNotExit) }
+            }
+        }
+        let signalled = process.terminationReason == .uncaughtSignal
+        guard !signalled, process.terminationStatus == 0 else {
+            return .failure(signalled && process.terminationStatus == SIGTERM ? .timedOut : .failed(status: process.terminationStatus, signalled: signalled))
+        }
+        return .success(NettopParser.parse(String(decoding: data, as: UTF8.self)))
     }
 }
 

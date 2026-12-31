@@ -39,53 +39,101 @@ final class ApplicationsViewModel: ObservableObject {
         return list
     }
 
+    @Published private(set) var loadError: String?
+
+    private var loadTask: Task<Void, Never>?
+    private var historyTask: Task<Void, Never>?
+    /// Each load gets a number; a result is only shown if it belongs to the latest one.
+    private var loadID = 0
+    private var historyID = 0
+
+    private struct Loaded: Sendable {
+        var interval: DateInterval
+        var apps: [AppUsage]
+        var totals: Totals
+    }
+
     func load() {
         guard let model else { return }
-        let store = model.store
-        let cal = model.calendar
-        let custom = DateInterval(start: cal.startOfDay(for: customStart), end: cal.dayInterval(containing: max(customEnd, customStart)).end)
-        let firstRecord: Date?
-        do {
-            firstRecord = try store.earliestRecord()
-        } catch {
-            StoreLog.failed("Loading app usage", error)
+        loadTask?.cancel()
+        loadID += 1
+        let id = loadID
+        loading = true
+
+        if option == .session {
+            // The current session comes from the in-memory counters since launch, not from the database,
+            // whose 15-minute buckets would pull in traffic from before NETORA started.
+            let monitor = model.monitor
+            loadTask = Task { [weak self] in
+                let snapshot = await monitor.sessionSnapshot()
+                guard let self, !Task.isCancelled, id == self.loadID else { return }
+                self.publish(Loaded(interval: DateInterval(start: snapshot.start, end: max(Date(), snapshot.start)),
+                                    apps: snapshot.apps, totals: snapshot.totals))
+            }
             return
         }
-        let period = option.period(sessionStart: model.sessionStart, firstRecord: firstRecord, custom: custom)
-        let interval = period.interval(now: Date(), calendar: cal)
-        loading = true
-        Task.detached(priority: .userInitiated) {
-            do {
-                let apps = try store.appTotals(in: interval)
-                let totals = try store.totals(in: interval)
-                await MainActor.run {
-                    self.interval = interval
-                    self.apps = apps
-                    self.interfaceTotal = totals
-                    self.loading = false
-                    if let s = self.selected { self.selected = apps.first { $0.id == s.id } }
+
+        let store = model.store
+        let cal = model.calendar
+        let option = self.option
+        let sessionStart = model.sessionStart
+        let custom = DateInterval(start: cal.startOfDay(for: customStart), end: cal.dayInterval(containing: max(customEnd, customStart)).end)
+        loadTask = Task { [weak self] in
+            let result: Result<Loaded, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let period = option.period(sessionStart: sessionStart, firstRecord: try store.earliestRecord(), custom: custom)
+                    let interval = period.interval(now: Date(), calendar: cal)
+                    return .success(Loaded(interval: interval, apps: try store.appTotals(in: interval), totals: try store.totals(in: interval)))
+                } catch {
+                    return .failure(error)
                 }
-            } catch {
-                // Keep the list that was last read successfully.
+            }.value
+            guard let self, !Task.isCancelled, id == self.loadID else { return }
+            switch result {
+            case .success(let loaded):
+                self.publish(loaded)
+            case .failure(let error):
+                // Keep the list that was last read successfully, and say so.
                 StoreLog.failed("Loading app usage", error)
-                await MainActor.run { self.loading = false }
+                self.loadError = StoreLog.message(error) + " The figures shown may be out of date."
+                self.loading = false
             }
         }
     }
 
+    private func publish(_ loaded: Loaded) {
+        interval = loaded.interval
+        apps = loaded.apps
+        interfaceTotal = loaded.totals
+        loadError = nil
+        loading = false
+        if let s = selected { selected = loaded.apps.first { $0.id == s.id } }
+    }
+
+    /// The selected app's daily chart covers exactly the chosen period.
     private func loadHistory() {
+        historyTask?.cancel()
+        historyID += 1
+        let id = historyID
         guard let model, let app = selected else { history = []; return }
         let store = model.store
         let cal = model.calendar
-        var range = interval
-        if cal.dayStarts(in: range).count < 7 { range = UsagePeriod.last7Days.interval(now: Date(), calendar: cal) }
-        Task.detached(priority: .userInitiated) {
-            do {
-                let rows = try store.appRows(appID: app.app.id, in: range)
-                let days = Aggregator.daily(rows: rows, coverage: [:], interval: range, calendar: cal)
-                await MainActor.run { self.history = days }
-            } catch {
+        let range = interval
+        historyTask = Task { [weak self] in
+            let result: Result<[DayUsage], Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    let rows = try store.appRows(appID: app.app.id, in: range)
+                    return .success(Aggregator.daily(rows: rows, coverage: [:], interval: range, calendar: cal))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self, !Task.isCancelled, id == self.historyID, self.selected?.id == app.id else { return }
+            switch result {
+            case .success(let days): self.history = days
+            case .failure(let error):
                 StoreLog.failed("Loading the app's usage history", error)
+                self.loadError = StoreLog.message(error)
             }
         }
     }
@@ -105,6 +153,9 @@ struct ApplicationsPage: View {
 
             if !settings.perAppMonitoring {
                 NoticeBanner(symbol: "app.dashed", text: "Per-app monitoring is turned off — only previously recorded app data is shown.")
+            }
+            if let error = vm.loadError {
+                NoticeBanner(symbol: "exclamationmark.triangle", text: error)
             }
 
             HStack(alignment: .top, spacing: 14) {
@@ -140,7 +191,7 @@ struct ApplicationsPage: View {
             }
 
             if let app = vm.selected {
-                Card("\(app.app.displayName) — daily usage", symbol: "chart.bar.xaxis") {
+                Card("\(app.app.displayName) — daily usage, \(Fmt.range(vm.interval))", symbol: "chart.bar.xaxis") {
                     HStack(spacing: 24) {
                         StatValue(value: settings.bytes(app.total), caption: "Total in period", size: 18)
                         StatValue(value: settings.bytes(app.rxBytes), caption: "Downloaded", size: 18)

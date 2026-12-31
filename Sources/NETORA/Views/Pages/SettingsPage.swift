@@ -12,6 +12,7 @@ struct SettingsPage: View {
     @State private var dbSize: UInt64 = 0
     @State private var storageMessage: String?
     @State private var notificationStatus = "Unknown"
+    @State private var exporting = false
 
     var body: some View {
         Form {
@@ -104,33 +105,19 @@ struct SettingsPage: View {
                     .buttonStyle(.link)
                 }
                 HStack {
-                    Button("Export usage history (CSV)…") {
-                        model.flushAndRefresh()
-                        do {
-                            let csv = try model.store.exportUsageCSV()
-                            storageMessage = nil
-                            ExportService.save(data: Data(csv.utf8), suggestedName: "NETORA usage history.csv", type: .commaSeparatedText)
-                        } catch {
-                            StoreLog.failed("Exporting usage history", error)
-                            storageMessage = StoreLog.message(error) + " Nothing was exported."
-                        }
-                    }
-                    Button("Export app history (CSV)…") {
-                        model.flushAndRefresh()
-                        do {
-                            let csv = try model.store.exportAppUsageCSV()
-                            storageMessage = nil
-                            ExportService.save(data: Data(csv.utf8), suggestedName: "NETORA app history.csv", type: .commaSeparatedText)
-                        } catch {
-                            StoreLog.failed("Exporting app history", error)
-                            storageMessage = StoreLog.message(error) + " Nothing was exported."
-                        }
-                    }
+                    Button("Export usage history (CSV)…") { Task { await export(.usage, name: "NETORA usage history.csv") } }
+                    Button("Export app history (CSV)…") { Task { await export(.apps, name: "NETORA app history.csv") } }
+                    if exporting { ProgressView().controlSize(.small) }
                 }
+                .disabled(exporting || model.isDeletingData)
                 if let storageMessage {
                     Text(storageMessage).font(.caption).foregroundStyle(.orange)
                 }
-                Button("Delete all data…", role: .destructive) { confirmDelete = true }
+                HStack {
+                    Button("Delete all data…", role: .destructive) { confirmDelete = true }
+                        .disabled(model.isDeletingData || exporting)
+                    if model.isDeletingData { ProgressView().controlSize(.small) }
+                }
             }
 
             Section("Privacy") {
@@ -187,9 +174,25 @@ struct SettingsPage: View {
             }
         }
         .confirmationDialog("Delete all NETORA data?", isPresented: $confirmDelete) {
-            Button("Delete everything", role: .destructive) { model.deleteAllData(); updateDatabaseSize() }
+            Button("Delete everything", role: .destructive) {
+                Task {
+                    storageMessage = await model.deleteAllData().map { "Your data was not deleted. " + $0 }
+                    updateDatabaseSize()
+                }
+            }
         } message: {
             Text("This permanently erases all usage history, network profiles, data plans and reports from this Mac. It cannot be undone. Consider exporting your history first.")
+        }
+    }
+
+    /// Saves pending readings and builds the file in the background, then asks where to save it.
+    private func export(_ kind: HistoryExport, name: String) async {
+        exporting = true
+        let result = await model.exportCSV(kind)
+        exporting = false
+        storageMessage = result.message
+        if let data = result.data {
+            ExportService.save(data: data, suggestedName: name, type: .commaSeparatedText)
         }
     }
 

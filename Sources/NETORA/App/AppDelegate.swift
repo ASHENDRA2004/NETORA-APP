@@ -13,23 +13,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var cancellables: Set<AnyCancellable> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Headless verification hook: `NETORA --render-report-pdf <file.pdf>` renders this week's
-        // report from the real database and exits (used by scripts/verify_pdf.sh).
-        let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "--render-report-pdf"), i + 1 < args.count {
-            let cal = settings.calendar
-            let r: WeeklyReport
-            do {
-                r = try ReportBuilder(store: model.store, calendar: cal).weekly(for: cal.weekInterval(containing: Date()))
-            } catch {
-                print("PDF failed: " + StoreLog.message(error))
-                exit(1)
-            }
-            let ok = PDFExporter.write(report: ReportDisplay(weekly: r, title: "Weekly Report"), unit: settings.unitStyle,
-                                       to: URL(fileURLWithPath: args[i + 1]))
-            print(ok ? "PDF written" : "PDF failed")
-            exit(ok ? 0 : 1)
-        }
         NotificationService.shared.setUp()
         NotificationService.shared.onOpenReport = { [weak self] id in
             self?.model.pendingReportID = id
@@ -53,7 +36,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { self?.model.monitor.frontmostBundlePath = app?.bundleURL?.path }
+            let path = app?.bundleURL?.path
+            MainActor.assumeIsolated { self?.model.monitor.setFrontmostBundlePath(path) }
         }
         NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.model.refresh() }
@@ -76,8 +60,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        model.shutdown()
-        return .terminateNow
+        // Save the last readings without blocking the main thread. If saving takes too long, quit anyway:
+        // the readings stay in the counters' checkpoint and are recovered (as approximate) on the next launch.
+        model.shutdown { [weak self] in self?.replyToTermination() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.replyToTermination() }
+        return .terminateLater
+    }
+
+    private var terminationReplied = false
+
+    private func replyToTermination() {
+        guard !terminationReplied else { return }
+        terminationReplied = true
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

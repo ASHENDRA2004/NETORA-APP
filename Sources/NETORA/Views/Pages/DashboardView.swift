@@ -32,16 +32,7 @@ struct DashboardView: View {
         }
         .frame(minWidth: 860, minHeight: 580)
         .preferredColorScheme(settings.appearance.colorScheme)
-        .alert(model.actionError?.title ?? "", isPresented: actionErrorShown, presenting: model.actionError) { _ in
-            Button("OK") { model.actionError = nil }
-        } message: { error in
-            Text(error.message)
-        }
-    }
-
-    /// An edit that failed to save (plans, network names, profiles) is reported here, in plain language.
-    private var actionErrorShown: Binding<Bool> {
-        Binding(get: { model.actionError != nil }, set: { if !$0 { model.actionError = nil } })
+        .modifier(ActionErrorAlert(model: model))
     }
 
     private var sidebarFooter: some View {
@@ -298,5 +289,23 @@ struct LiveAppsTable: View {
                 Divider().opacity(0.4)
             }
         }
+    }
+}
+
+/// An edit that failed to save (plans, network names, profiles) is reported in plain language.
+/// macOS won't show a window's alert over an open sheet, so sheets that save attach this as well.
+struct ActionErrorAlert: ViewModifier {
+    @ObservedObject var model: AppModel
+
+    func body(content: Content) -> some View {
+        content.alert(model.actionError?.title ?? "", isPresented: shown, presenting: model.actionError) { _ in
+            Button("OK") { model.actionError = nil }
+        } message: { error in
+            Text(error.message)
+        }
+    }
+
+    private var shown: Binding<Bool> {
+        Binding(get: { model.actionError != nil }, set: { if !$0 { model.actionError = nil } })
     }
 }

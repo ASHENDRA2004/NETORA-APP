@@ -31,8 +31,9 @@ struct DataPlansPage: View {
             }
         }
         .sheet(item: $editing) { plan in
-            PlanEditor(plan: plan, networks: model.networks, onSave: { model.savePlan($0); editing = nil }, onCancel: { editing = nil })
+            PlanEditor(plan: plan, networks: model.networks, onSave: { if model.savePlan($0) { editing = nil } }, onCancel: { editing = nil })
                 .environmentObject(settings)
+                .modifier(ActionErrorAlert(model: model))
         }
     }
 

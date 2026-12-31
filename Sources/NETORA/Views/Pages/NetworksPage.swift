@@ -171,13 +171,14 @@ struct NetworksPage: View {
                 Text("Original name: \(p.name)").font(.system(size: 11)).foregroundStyle(.secondary)
                 TextField("Display name", text: $newName).textFieldStyle(.roundedBorder).frame(width: 300)
                 HStack {
-                    Button("Reset to original") { model.renameNetwork(p.id, to: ""); renaming = nil }
+                    Button("Reset to original") { if model.renameNetwork(p.id, to: "") { renaming = nil } }
                     Spacer()
                     Button("Cancel") { renaming = nil }.keyboardShortcut(.cancelAction)
-                    Button("Save") { model.renameNetwork(p.id, to: newName); renaming = nil }.keyboardShortcut(.defaultAction)
+                    Button("Save") { if model.renameNetwork(p.id, to: newName) { renaming = nil } }.keyboardShortcut(.defaultAction)
                 }
             }
             .padding(20)
+            .modifier(ActionErrorAlert(model: model))
         }
         .confirmationDialog("Remove “\(removing?.displayName ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             presenting: removing) { p in

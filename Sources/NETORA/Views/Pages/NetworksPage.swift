@@ -12,17 +12,28 @@ struct NetworkStats: Identifiable, Equatable {
 @MainActor
 final class NetworksViewModel: ObservableObject {
     @Published var stats: [NetworkStats] = []
-    @Published var selectedID: String? { didSet { loadDetail() } }
-    @Published var detailDays: [DayUsage] = []
+    @Published var selectedID: String? { didSet { if selectedID != oldValue { loadDetail() } } }
+    @Published private(set) var detailDays: [DayUsage] = []
+    /// The network `detailDays` belongs to; the chart is shown only when it matches the selection.
+    @Published private(set) var detailID: String?
     @Published var unattributedMonth = Totals()
+    /// Plain-language message when the latest figures couldn't be read (the last good ones stay on screen).
+    @Published private(set) var loadError: String?
     weak var model: AppModel?
+
+    private var statsRequests = LatestRequest()
+    private var detailRequests = LatestRequest()
+    private var statsTask: Task<Void, Never>?
+    private var detailTask: Task<Void, Never>?
 
     func load() {
         guard let model else { return }
         let store = model.store
         let cal = model.calendar
         let now = Date()
-        Task.detached(priority: .userInitiated) {
+        statsTask?.cancel()
+        let ticket = statsRequests.begin()
+        statsTask = Task.detached(priority: .userInitiated) {
             let today = cal.dayInterval(containing: now)
             let week = cal.weekInterval(containing: now)
             let month = cal.monthInterval(containing: now)
@@ -35,28 +46,56 @@ final class NetworksViewModel: ObservableObject {
                 }
                 let unattributed = try store.totals(in: month, networkIDs: [NetworkProfile.unattributedID])
                 await MainActor.run {
+                    guard self.statsRequests.isCurrent(ticket) else { return }
                     self.stats = stats
                     self.unattributedMonth = unattributed
-                    if self.selectedID == nil { self.selectedID = stats.first?.id }
+                    self.loadError = nil
+                    let previous = self.selectedID
+                    if previous == nil || !stats.contains(where: { $0.id == previous }) {
+                        // Nothing selected yet, or the selected network was removed or forgotten.
+                        self.selectedID = stats.first?.id
+                    }
+                    // Same network still selected (didSet doesn't fire): refresh its history too.
+                    if self.selectedID == previous { self.loadDetail() }
                 }
             } catch {
-                // Keep the figures that were last read successfully.
                 StoreLog.failed("Loading your networks", error)
+                let message = StoreLog.message(error)
+                await MainActor.run {
+                    guard self.statsRequests.isCurrent(ticket) else { return }
+                    // Keep the figures that were last read successfully, and say they may be out of date.
+                    self.loadError = message
+                }
             }
         }
     }
 
     private func loadDetail() {
-        guard let model, let id = selectedID else { detailDays = []; return }
+        detailTask?.cancel()
+        let ticket = detailRequests.begin()
+        guard let model, let id = selectedID else {
+            detailDays = []
+            detailID = nil
+            return
+        }
         let store = model.store
         let cal = model.calendar
-        Task.detached(priority: .userInitiated) {
+        detailTask = Task.detached(priority: .userInitiated) {
             let range = UsagePeriod.last30Days.interval(now: Date(), calendar: cal)
             do {
                 let days = try store.daily(in: range, calendar: cal, networkIDs: [id])
-                await MainActor.run { self.detailDays = days }
+                await MainActor.run {
+                    guard self.detailRequests.isCurrent(ticket) else { return }
+                    self.detailDays = days
+                    self.detailID = id
+                }
             } catch {
                 StoreLog.failed("Loading the network's usage history", error)
+                let message = StoreLog.message(error)
+                await MainActor.run {
+                    guard self.detailRequests.isCurrent(ticket) else { return }
+                    self.loadError = message
+                }
             }
         }
     }
@@ -91,6 +130,10 @@ struct NetworksPage: View {
                 }
             }
 
+            if let error = vm.loadError {
+                NoticeBanner(symbol: "exclamationmark.triangle", text: error + " The figures shown may be out of date.")
+            }
+
             if vm.stats.isEmpty {
                 Card { EmptyStateView(symbol: "wifi", title: "No networks yet", message: "Networks appear after NETORA records traffic on them (first save ≈ 30 s).") }
             } else {
@@ -105,8 +148,12 @@ struct NetworksPage: View {
 
             if let id = vm.selectedID, let s = vm.stats.first(where: { $0.id == id }) {
                 Card("\(s.profile.displayName) — last 30 days", symbol: "chart.bar") {
-                    DailyUsageChart(days: vm.detailDays, unit: settings.unitStyle, height: 200, labelFormat: DateFormatter.netora("d MMM"))
-                    let plans = model.plans.filter { $0.networkIDs.contains(id) }
+                    if vm.detailID == id {
+                        DailyUsageChart(days: vm.detailDays, unit: settings.unitStyle, height: 200, labelFormat: DateFormatter.netora("d MMM"))
+                    } else {
+                        ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 200)
+                    }
+                    let plans = model.plans.filter { !$0.appliesToAllNetworks && $0.networkIDs.contains(id) }
                     HStack {
                         Text(plans.isEmpty ? "No data plan is linked to this network." : "Plans: " + plans.map(\.name).joined(separator: ", "))
                             .font(.system(size: 11)).foregroundStyle(.secondary)

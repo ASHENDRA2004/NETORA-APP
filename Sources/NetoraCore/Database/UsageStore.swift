@@ -778,6 +778,16 @@ public final class UsageStore: @unchecked Sendable {
         }
     }
 
+    /// One saved report, or nil when none is stored under `id`. Reads only that record.
+    public func report(id: String) throws -> StoredReport? {
+        try read("the saved report") {
+            try db.prepare("SELECT id, kind, period_start, period_end, generated_at, json FROM reports WHERE id = ?").first([id]) {
+                StoredReport(id: $0.string(0), kind: $0.string(1), periodStart: $0.date(2), periodEnd: $0.date(3),
+                             generatedAt: $0.date(4), json: Data($0.string(5).utf8))
+            }
+        }
+    }
+
     public func hasReport(id: String) throws -> Bool {
         try read("your saved reports") { try db.prepare("SELECT 1 FROM reports WHERE id = ?").first([id]) { _ in true } ?? false }
     }

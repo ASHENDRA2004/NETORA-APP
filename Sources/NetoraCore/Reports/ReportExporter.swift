@@ -24,47 +24,59 @@ public enum ReportExporter {
         return f.string(from: d)
     }
 
-    public static func csv(_ r: WeeklyReport, calendar: Calendar) -> String {
+    /// CSV for a weekly, daily or custom-range report. `period` sets the title and the comparison row,
+    /// so a daily export never calls itself weekly.
+    public static func csv(_ r: WeeklyReport, period: ReportPeriod, calendar: Calendar) -> String {
         var out: [String] = []
-        out.append("NETORA Weekly Report,\(day(r.periodStart, calendar)),\(day(r.periodEnd.addingTimeInterval(-1), calendar))")
+        out.append("NETORA \(period.title),\(day(r.periodStart, calendar)),\(day(r.periodEnd.addingTimeInterval(-1), calendar))")
         out.append("")
         out.append("metric,value_bytes")
         out.append("total,\(r.totals.total)")
         out.append("downloaded,\(r.totals.rxBytes)")
         out.append("uploaded,\(r.totals.txBytes)")
-        out.append("average_daily,\(Int(r.averageDailyBytes))")
-        out.append("previous_week_total,\(r.previousTotals.total)")
+        out.append("average_daily,\(wholeBytes(r.averageDailyBytes))")
+        out.append("compared_with,\(CSV.escape(period.comparisonLabel))")
+        out.append("\(period.csvPreviousTotalKey),\(r.previousTotals.total)")
         out.append("change_percent,\(r.changeFraction.map { String(format: "%.1f", $0 * 100) } ?? "n/a")")
         out.append("approximate_bytes,\(r.coverage.approximateBytes)")
         out.append("monitoring_coverage_percent,\(String(format: "%.1f", r.coverage.fraction * 100))")
         out.append("")
         out.append(dailyCSV(r.days, calendar: calendar))
         out.append("")
-        out.append(appsCSV(r.topApps, unattributed: r.unattributedAppBytes))
+        out.append(appsCSV(r.appBreakdown))
         out.append("")
         out.append(networksCSV(r.networks))
         return out.joined(separator: "\n") + "\n"
     }
 
     public static func csv(_ r: MonthlyReport, calendar: Calendar) -> String {
+        let period = ReportPeriod.monthly
         var out: [String] = []
-        out.append("NETORA Monthly Report,\(day(r.periodStart, calendar)),\(day(r.periodEnd.addingTimeInterval(-1), calendar))")
+        out.append("NETORA \(period.title),\(day(r.periodStart, calendar)),\(day(r.periodEnd.addingTimeInterval(-1), calendar))")
         out.append("")
         out.append("metric,value_bytes")
         out.append("total,\(r.totals.total)")
         out.append("downloaded,\(r.totals.rxBytes)")
         out.append("uploaded,\(r.totals.txBytes)")
-        out.append("average_daily,\(Int(r.averageDailyBytes))")
+        out.append("average_daily,\(wholeBytes(r.averageDailyBytes))")
+        if let previous = r.previousMonths.last {
+            out.append("compared_with,\(CSV.escape(period.comparisonLabel))")
+            out.append("\(period.csvPreviousTotalKey),\(previous.totals.total)")
+        }
         if let e = r.estimatedMonthEndBytes { out.append("estimated_month_end (estimate),\(e)") }
+        out.append("approximate_bytes,\(r.coverage.approximateBytes)")
         out.append("monitoring_coverage_percent,\(String(format: "%.1f", r.coverage.fraction * 100))")
         out.append("")
         out.append(dailyCSV(r.days, calendar: calendar))
         out.append("")
-        out.append(appsCSV(r.topApps, unattributed: r.unattributedAppBytes))
+        out.append(appsCSV(r.appBreakdown))
         out.append("")
         out.append(networksCSV(r.networks))
         return out.joined(separator: "\n") + "\n"
     }
+
+    /// An average in whole bytes for CSV (never traps on an out-of-range value).
+    static func wholeBytes(_ value: Double) -> UInt64 { UInt64(0).plusEstimate(value) }
 
     public static func dailyCSV(_ days: [DayUsage], calendar: Calendar) -> String {
         var lines = ["date,downloaded_bytes,uploaded_bytes,total_bytes,monitored_seconds"]
@@ -72,10 +84,12 @@ public enum ReportExporter {
         return lines.joined(separator: "\n")
     }
 
-    static func appsCSV(_ apps: [AppUsage], unattributed: UInt64) -> String {
+    /// The same rows as the report on screen: listed apps, "Other apps" (when there are more), unattributed traffic.
+    static func appsCSV(_ apps: AppBreakdown) -> String {
         var lines = ["application,downloaded_bytes,uploaded_bytes,total_bytes"]
-        for a in apps { lines.append("\(CSV.escape(a.app.displayName)),\(a.rxBytes),\(a.txBytes),\(a.total)") }
-        lines.append("Unattributed traffic,,,\(unattributed)")
+        for a in apps.listed { lines.append("\(CSV.escape(a.app.displayName)),\(a.rxBytes),\(a.txBytes),\(a.total)") }
+        if apps.otherBytes > 0 || (apps.otherCount ?? 0) > 0 { lines.append("\(CSV.escape(apps.otherLabel)),,,\(apps.otherBytes)") }
+        lines.append("Unattributed traffic,,,\(apps.unattributedBytes)")
         return lines.joined(separator: "\n")
     }
 

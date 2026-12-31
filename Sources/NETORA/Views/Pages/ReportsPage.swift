@@ -17,17 +17,46 @@ final class ReportsViewModel: ObservableObject {
         var stored: Bool
     }
 
-    @Published var mode: Mode = .weekly { didSet { loadList() } }
+    /// The report on screen, kept together with the data it was built from so exports always match the display.
+    enum Loaded {
+        case weekly(WeeklyReport, ReportPeriod, ReportDisplay)
+        case monthly(MonthlyReport, ReportDisplay)
+
+        var display: ReportDisplay {
+            switch self {
+            case .weekly(_, _, let d), .monthly(_, let d): return d
+            }
+        }
+    }
+
+    /// A saved report that couldn't be shown as saved. The user decides whether to rebuild it from current data.
+    struct SavedReportProblem: Equatable {
+        var entryID: String
+        var message: String
+    }
+
+    @Published var mode: Mode = .weekly { didSet { if mode != oldValue { loadList() } } }
     @Published var entries: [Entry] = []
-    @Published var selectedID: String? { didSet { loadSelected() } }
-    @Published var display: ReportDisplay?
-    @Published var weekly: WeeklyReport?
-    @Published var monthly: MonthlyReport?
+    @Published var selectedID: String? { didSet { if selectedID != oldValue { loadSelected() } } }
+    @Published private(set) var loaded: Loaded?
+    @Published private(set) var loading = false
+    /// Plain-language message when the report or list could not be read.
+    @Published private(set) var loadError: String?
+    @Published private(set) var savedReportProblem: SavedReportProblem?
     @Published var day = Date() { didSet { if mode == .daily { loadSelected() } } }
     @Published var customStart = Calendar.current.date(byAdding: .day, value: -13, to: Date())!
     @Published var customEnd = Date()
-    @Published var loading = false
     weak var model: AppModel?
+
+    private var listRequests = LatestRequest()
+    private var reportRequests = LatestRequest()
+    private var listTask: Task<Void, Never>?
+    private var reportTask: Task<Void, Never>?
+    private var loadedKey: String?
+
+    var display: ReportDisplay? { loaded?.display }
+    /// Export only what is on screen, and never while a different report is still loading.
+    var canExport: Bool { loaded != nil && !loading }
 
     func loadList() {
         guard let model else { return }
@@ -35,16 +64,22 @@ final class ReportsViewModel: ObservableObject {
         let cal = model.calendar
         let now = Date()
         let mode = self.mode
-        display = nil
-        weekly = nil
-        monthly = nil
+        listTask?.cancel()
+        let ticket = listRequests.begin()
+        // Anything still loading belongs to the previous mode.
+        reportTask?.cancel()
+        reportRequests.invalidate()
+        loaded = nil
+        loadedKey = nil
+        loadError = nil
+        savedReportProblem = nil
+        loading = false
         guard mode == .weekly || mode == .monthly else {
             entries = []
-            selectedID = nil
-            loadSelected()
+            if selectedID == nil { loadSelected() } else { selectedID = nil } // didSet loads
             return
         }
-        Task.detached(priority: .userInitiated) {
+        listTask = Task.detached(priority: .userInitiated) {
             do {
                 var list: [Entry] = []
                 if mode == .weekly {
@@ -72,25 +107,34 @@ final class ReportsViewModel: ObservableObject {
                 }
                 let result = list
                 await MainActor.run {
+                    guard self.listRequests.isCurrent(ticket) else { return }
                     self.entries = result
                     let pending = model.pendingReportID
+                    let previous = self.selectedID
                     if let pending, result.contains(where: { $0.id == pending }) {
                         self.selectedID = pending
                         model.pendingReportID = nil
-                    } else if self.selectedID == nil || !result.contains(where: { $0.id == self.selectedID }) {
+                    } else if previous == nil || !result.contains(where: { $0.id == previous }) {
                         self.selectedID = result.first?.id
-                    } else {
-                        self.loadSelected()
                     }
+                    // Same selection as before (didSet doesn't fire): load it again for the new list.
+                    if self.selectedID == previous { self.loadSelected() }
                 }
             } catch {
-                // Keep the list that was last read successfully.
                 StoreLog.failed("Loading the list of reports", error)
+                let message = (error as? LocalizedError)?.errorDescription ?? "NETORA couldn’t read your saved reports."
+                await MainActor.run {
+                    guard self.listRequests.isCurrent(ticket) else { return }
+                    // Keep the list that was last read successfully.
+                    self.loadError = message
+                }
             }
         }
     }
 
-    func loadSelected() {
+    /// Loads the selected report. A saved report is shown as saved; if its copy can't be used, the problem is
+    /// shown and nothing is rebuilt unless `rebuild` is true (the user asked for it).
+    func loadSelected(rebuild: Bool = false) {
         guard let model else { return }
         let store = model.store
         let cal = model.calendar
@@ -99,60 +143,95 @@ final class ReportsViewModel: ObservableObject {
         let entry = entries.first { $0.id == selectedID }
         let day = self.day
         let custom = DateInterval(start: cal.startOfDay(for: customStart), end: cal.dayInterval(containing: max(customEnd, customStart)).end)
+        // What is being loaded. A report for something else is cleared at once, so it is never shown
+        // (or exported) under the new selection; reloading the same report keeps it on screen meanwhile.
+        let key: String
+        switch mode {
+        case .weekly, .monthly: key = "\(mode.rawValue)|\(entry?.id ?? "-")"
+        case .daily: key = "daily|\(cal.startOfDay(for: day).timeIntervalSince1970)"
+        case .custom: key = "custom|\(custom.start.timeIntervalSince1970)|\(custom.end.timeIntervalSince1970)"
+        }
+        if key != loadedKey { loaded = nil }
+        reportTask?.cancel()
+        let ticket = reportRequests.begin()
         loading = true
-        Task.detached(priority: .userInitiated) {
+        loadError = nil
+        savedReportProblem = nil
+        reportTask = Task.detached(priority: .userInitiated) {
+            enum Outcome {
+                case loaded(Loaded?)
+                case savedProblem(SavedReportProblem)
+            }
+            func publish(_ outcome: Outcome) async {
+                await MainActor.run {
+                    guard self.reportRequests.isCurrent(ticket) else { return }
+                    switch outcome {
+                    case .loaded(let l): self.loaded = l
+                    case .savedProblem(let p):
+                        self.loaded = nil
+                        self.savedReportProblem = p
+                    }
+                    self.loadedKey = key
+                    self.loading = false
+                }
+            }
             do {
                 let builder = ReportBuilder(store: store, calendar: cal)
-                var display: ReportDisplay?
-                var weekly: WeeklyReport?
-                var monthly: MonthlyReport?
                 switch mode {
                 case .weekly:
-                    if let entry {
-                        if entry.stored, let r = try store.reports().first(where: { $0.id == entry.id }),
-                           let w = try? ReportExporter.decoder().decode(WeeklyReport.self, from: r.json) {
-                            weekly = w
-                        } else {
-                            weekly = try builder.weekly(for: entry.interval, now: now)
+                    guard let entry else { await publish(.loaded(nil)); return }
+                    if entry.stored && !rebuild {
+                        do {
+                            let w = try SavedReport.weekly(try store.report(id: entry.id))
+                            await publish(.loaded(.weekly(w, .weekly, ReportDisplay(weekly: w, period: .weekly, source: .saved))))
+                        } catch let e as SavedReportError {
+                            StoreLog.failed("Opening the saved report \(entry.id)", e)
+                            await publish(.savedProblem(SavedReportProblem(entryID: entry.id, message: e.errorDescription ?? "")))
                         }
-                        display = ReportDisplay(weekly: weekly!, title: "Weekly Report")
+                    } else {
+                        let w = try builder.weekly(for: entry.interval, now: now)
+                        let source: ReportDisplay.Source = entry.stored ? .rebuilt(at: now) : .live
+                        await publish(.loaded(.weekly(w, .weekly, ReportDisplay(weekly: w, period: .weekly, source: source))))
                     }
                 case .monthly:
-                    if let entry {
-                        if entry.stored, let r = try store.reports().first(where: { $0.id == entry.id }),
-                           let m = try? ReportExporter.decoder().decode(MonthlyReport.self, from: r.json) {
-                            monthly = m
-                        } else {
-                            monthly = try builder.monthly(for: entry.interval, now: now)
+                    guard let entry else { await publish(.loaded(nil)); return }
+                    if entry.stored && !rebuild {
+                        do {
+                            let m = try SavedReport.monthly(try store.report(id: entry.id))
+                            await publish(.loaded(.monthly(m, ReportDisplay(monthly: m, source: .saved))))
+                        } catch let e as SavedReportError {
+                            StoreLog.failed("Opening the saved report \(entry.id)", e)
+                            await publish(.savedProblem(SavedReportProblem(entryID: entry.id, message: e.errorDescription ?? "")))
                         }
-                        display = ReportDisplay(monthly: monthly!, title: "Monthly Report")
+                    } else {
+                        let m = try builder.monthly(for: entry.interval, now: now)
+                        let source: ReportDisplay.Source = entry.stored ? .rebuilt(at: now) : .live
+                        await publish(.loaded(.monthly(m, ReportDisplay(monthly: m, source: source))))
                     }
                 case .daily:
                     let interval = cal.dayInterval(containing: day)
                     let r = try builder.weekly(for: interval, now: now, id: "daily-" + Fmt.date.string(from: day))
-                    weekly = r
-                    var d = ReportDisplay(weekly: r, title: "Daily Report", previousLabel: "previous day")
-                    d.hourly = Aggregator.hourly(rows: try store.bucketRows(in: interval), calendar: cal)
+                    var d = ReportDisplay(weekly: r, period: .daily, source: .live)
+                    d.hourly = Aggregator.hourly(rows: try store.bucketRows(in: DateInterval(start: interval.start, end: max(interval.start, min(interval.end, now)))),
+                                                 calendar: cal)
                     d.highestDay = nil
                     d.lowestDay = nil
                     d.trend = nil
-                    display = d
+                    await publish(.loaded(.weekly(r, .daily, d)))
                 case .custom:
+                    let period = ReportPeriod.custom(days: cal.dayStarts(in: custom).count)
                     let r = try builder.weekly(for: custom, now: now, id: "custom-" + Fmt.date.string(from: custom.start))
-                    weekly = r
-                    display = ReportDisplay(weekly: r, title: "Usage Report", previousLabel: "previous \(cal.dayStarts(in: custom).count) days")
-                }
-                let (d, w, m) = (display, weekly, monthly)
-                await MainActor.run {
-                    self.display = d
-                    self.weekly = w
-                    self.monthly = m
-                    self.loading = false
+                    await publish(.loaded(.weekly(r, period, ReportDisplay(weekly: r, period: period, source: .live))))
                 }
             } catch {
-                // Keep the report that was last shown rather than an empty one.
                 StoreLog.failed("Loading the report", error)
-                await MainActor.run { self.loading = false }
+                let message = (error as? LocalizedError)?.errorDescription ?? "NETORA couldn’t build this report."
+                await MainActor.run {
+                    guard self.reportRequests.isCurrent(ticket) else { return }
+                    // Keep the report that was last shown rather than an empty one, and say why it didn't change.
+                    self.loadError = message
+                    self.loading = false
+                }
             }
         }
     }
@@ -161,28 +240,39 @@ final class ReportsViewModel: ObservableObject {
         guard let d = display else { return "NETORA Report" }
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
-        return "NETORA \(d.title) \(f.string(from: d.interval.start))"
+        return "NETORA \(d.title)\(d.source == .saved || d.source == .live ? "" : " (rebuilt)") \(f.string(from: d.interval.start))"
     }
 
     func exportCSV() {
-        guard let model else { return }
+        guard let model, canExport, let loaded else { return }
         let csv: String
-        if let m = monthly, mode == .monthly { csv = ReportExporter.csv(m, calendar: model.calendar) }
-        else if let w = weekly { csv = ReportExporter.csv(w, calendar: model.calendar) }
-        else { return }
+        switch loaded {
+        case .weekly(let w, let period, _): csv = ReportExporter.csv(w, period: period, calendar: model.calendar)
+        case .monthly(let m, _): csv = ReportExporter.csv(m, calendar: model.calendar)
+        }
         ExportService.save(data: Data(csv.utf8), suggestedName: fileBaseName + ".csv", type: .commaSeparatedText)
     }
 
     func exportJSON() {
-        let data: Data?
-        if let m = monthly, mode == .monthly { data = try? ReportExporter.json(m) }
-        else if let w = weekly { data = try? ReportExporter.json(w) }
-        else { data = nil }
-        if let data { ExportService.save(data: data, suggestedName: fileBaseName + ".json", type: .json) }
+        guard canExport, let loaded else { return }
+        let data: Data
+        do {
+            switch loaded {
+            case .weekly(let w, _, _): data = try ReportExporter.json(w)
+            case .monthly(let m, _): data = try ReportExporter.json(m)
+            }
+        } catch {
+            StoreLog.failed("Preparing the JSON export", error)
+            ExportService.presentError(NSError(domain: "NETORA", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "NETORA couldn’t prepare the JSON file.",
+                NSLocalizedRecoverySuggestionErrorKey: "Nothing was saved. Try exporting again, or choose CSV or PDF."]))
+            return
+        }
+        ExportService.save(data: data, suggestedName: fileBaseName + ".json", type: .json)
     }
 
     func exportPDF(unit: UnitStyle) {
-        guard let d = display else { return }
+        guard canExport, let d = display else { return }
         ExportService.savePDF(report: d, unit: unit, suggestedName: fileBaseName + ".pdf")
     }
 }
@@ -203,7 +293,11 @@ struct ReportsPage: View {
                 } label: { Label("Export", systemImage: "square.and.arrow.up") }
                 .menuStyle(.borderedButton)
                 .frame(width: 110)
-                .disabled(vm.display == nil)
+                .disabled(!vm.canExport)
+            }
+
+            if let error = vm.loadError {
+                NoticeBanner(symbol: "exclamationmark.triangle", text: error + (vm.display == nil ? "" : " The report below is the last one that loaded."))
             }
 
             Picker("Report type", selection: $vm.mode) {
@@ -250,10 +344,19 @@ struct ReportsPage: View {
                         }
                         .frame(maxWidth: 560)
                     }
-                    Card(vm.display.map { "\($0.title) · \(Fmt.range($0.interval))" } ?? "Report", symbol: "doc.richtext",
+                    Card(vm.display.map { "\($0.fullTitle) · \(Fmt.range($0.interval))" } ?? "Report", symbol: "doc.richtext",
                          trailing: vm.loading ? AnyView(ProgressView().controlSize(.small)) : nil) {
-                        if let d = vm.display {
+                        if let problem = vm.savedReportProblem {
+                            VStack(alignment: .leading, spacing: 10) {
+                                NoticeBanner(symbol: "exclamationmark.triangle", text: problem.message)
+                                Text("You can rebuild this report from the usage history NETORA has now. The rebuilt report is labelled as rebuilt and may differ from the original.")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                Button("Rebuild from current data") { vm.loadSelected(rebuild: true) }
+                            }
+                        } else if let d = vm.display {
                             ReportContentView(report: d, unit: settings.unitStyle)
+                        } else if vm.loading {
+                            EmptyStateView(symbol: "hourglass", title: "Loading report…", message: "Reading your usage history.")
                         } else {
                             EmptyStateView(symbol: "doc.text.magnifyingglass", title: "No report selected", message: "Choose a report or a period.")
                         }

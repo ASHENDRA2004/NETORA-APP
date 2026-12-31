@@ -18,7 +18,11 @@ struct DataPlansPage: View {
 
             NoticeBanner(text: "NETORA measures traffic on this Mac only. Your provider bills all devices on the connection and may count differently (headers, rounding, other devices), so its figure can differ. NETORA never buys data or changes your plan.")
 
-            if model.plans.isEmpty {
+            if model.unreadablePlanCount > 0 {
+                NoticeBanner(symbol: "exclamationmark.triangle", text: AppModel.unreadablePlansMessage(model.unreadablePlanCount))
+            }
+
+            if model.plans.isEmpty && model.unreadablePlanCount == 0 {
                 Card {
                     EmptyStateView(symbol: "gauge.with.dots.needle.0percent", title: "No data plans",
                                    message: "Create a plan to track a monthly allowance, get threshold alerts and see forecasts.")

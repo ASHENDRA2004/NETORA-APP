@@ -49,9 +49,10 @@ public struct ReportBuilder {
 
     /// Plan status at the end of the report (or now, for a period still running), counting usage only up to that moment.
     /// Uses each plan's current settings: NETORA keeps no history of plan edits (the report says so).
+    /// A plan whose saved data can't be read is left out (the Data Plans page says so) rather than blocking every report.
     func planSnapshots(upTo cutoff: Date) throws -> [PlanSnapshot] {
         let calculator = PlanCalculator(store: store, calendar: calendar)
-        return try store.plans().filter(\.isEnabled).map { PlanSnapshot(status: try calculator.status(for: $0, upTo: cutoff)) }
+        return try store.loadPlans().plans.filter(\.isEnabled).map { PlanSnapshot(status: try calculator.status(for: $0, upTo: cutoff)) }
     }
 
     /// Report for any range (weekly reports, daily reports and custom ranges share this shape).

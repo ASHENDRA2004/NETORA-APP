@@ -53,6 +53,20 @@ public struct NetworkProfile: Identifiable, Codable, Hashable, Sendable {
     public static let forgottenIDPrefix = "forgotten:"
     public static let forgottenName = "Forgotten network"
     public static func isForgotten(_ id: String) -> Bool { id.hasPrefix(forgottenIDPrefix) }
+    /// A new anonymous ID for a network whose name is being forgotten.
+    public static func newForgottenID() -> String { forgottenIDPrefix + UUID().uuidString }
+
+    /// A readable name for a network ID that has history but no profile (its profile was removed):
+    /// the part after `wifi:`, `hotspot:` or `ethernet:`, or a fixed label for hidden, legacy and forgotten networks.
+    public static func nameForRemovedNetwork(id: String) -> String {
+        if id == hiddenWiFiID { return "Hidden Wi‑Fi" }
+        if id == legacyUnknownWiFiID { return legacyUnknownWiFiName }
+        if isForgotten(id) { return forgottenName }
+        if id == unattributedID { return "Unattributed (gaps / sleep)" }
+        guard let colon = id.firstIndex(of: ":") else { return id }
+        let rest = id[id.index(after: colon)...]
+        return rest.isEmpty ? id : String(rest)
+    }
 
     /// ID for a named Wi‑Fi network (`wifi:<SSID>`), or `hiddenWiFiID` when there is no name.
     public static func wifiID(ssid: String?) -> String {

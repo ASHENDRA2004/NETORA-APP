@@ -136,6 +136,12 @@ public final class UsageEngine {
         batch = UsageBatch()
     }
 
+    /// Moves readings not yet saved from a network whose name was just forgotten to its new anonymous ID,
+    /// so the next save can't write the old ID or name back.
+    public func forgetNetwork(id: String, as newID: String) {
+        batch.forgetNetwork(id: id, as: newID)
+    }
+
     /// Starts a new session total (after "delete everything").
     public func resetSession() {
         session = Totals()

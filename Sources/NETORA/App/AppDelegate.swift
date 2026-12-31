@@ -113,7 +113,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let s = settings.unitStyle
         let down = ByteFormatter.rate(model.downloadRate, style: s)
         let up = ByteFormatter.rate(model.uploadRate, style: s)
-        let today = ByteFormatter.string(model.today.total, style: s)
+        // Unknown is not zero: until history has been read once, show a dash.
+        let today = model.historyLoaded ? ByteFormatter.string(model.today.total, style: s) : "—"
         let remaining = model.primaryPlan.map { ByteFormatter.string($0.remainingBytes, style: s) + " left" } ?? "No plan"
         let title: String
         switch settings.menuBarMode {

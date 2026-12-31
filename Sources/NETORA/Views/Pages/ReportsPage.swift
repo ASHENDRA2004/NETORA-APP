@@ -296,6 +296,10 @@ struct ReportsPage: View {
                 .disabled(!vm.canExport)
             }
 
+            if let problem = model.housekeepingProblems[.reports] {
+                NoticeBanner(symbol: "exclamationmark.triangle", text: HousekeepingTask.reports.failureSummary + " " + problem)
+            }
+
             if let error = vm.loadError {
                 NoticeBanner(symbol: "exclamationmark.triangle", text: error + (vm.display == nil ? "" : " The report below is the last one that loaded."))
             }

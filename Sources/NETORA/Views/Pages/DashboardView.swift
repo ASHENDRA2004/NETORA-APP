@@ -81,21 +81,23 @@ struct OverviewPage: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var settings: SettingsStore
 
+    /// A history total, or a dash while history has never been read (unknown is not zero).
+    private func totalsStat(_ t: Totals) -> some View {
+        model.historyLoaded
+            ? StatValue(value: settings.bytes(t.total), caption: "↓ \(settings.bytes(t.rxBytes))  ↑ \(settings.bytes(t.txBytes))")
+            : StatValue(value: "—", caption: "Not available yet")
+    }
+
     var body: some View {
         PageScroll {
             PageHeader(title: "Overview", subtitle: Fmt.day.string(from: Date()) + " · " + model.connectivity.primaryNetworkName)
             if let err = model.storeError { NoticeBanner(symbol: "exclamationmark.triangle", text: err) }
+            if let notice = model.historyNotice { NoticeBanner(symbol: "exclamationmark.triangle", text: notice) }
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 14)], spacing: 14) {
-                Card("Today", symbol: "sun.max") {
-                    StatValue(value: settings.bytes(model.today.total), caption: "↓ \(settings.bytes(model.today.rxBytes))  ↑ \(settings.bytes(model.today.txBytes))")
-                }
-                Card("This Week", symbol: "calendar") {
-                    StatValue(value: settings.bytes(model.week.total), caption: "↓ \(settings.bytes(model.week.rxBytes))  ↑ \(settings.bytes(model.week.txBytes))")
-                }
-                Card("This Month", symbol: "calendar.circle") {
-                    StatValue(value: settings.bytes(model.month.total), caption: "↓ \(settings.bytes(model.month.rxBytes))  ↑ \(settings.bytes(model.month.txBytes))")
-                }
+                Card("Today", symbol: "sun.max") { totalsStat(model.today) }
+                Card("This Week", symbol: "calendar") { totalsStat(model.week) }
+                Card("This Month", symbol: "calendar.circle") { totalsStat(model.month) }
                 Card("Remaining", symbol: "gauge.with.dots.needle.33percent") {
                     if let p = model.primaryPlan {
                         VStack(alignment: .leading, spacing: 8) {

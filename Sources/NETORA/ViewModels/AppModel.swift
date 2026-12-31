@@ -59,6 +59,27 @@ enum HistoryExport: Sendable {
     case usage, apps
 }
 
+/// The background checks NETORA runs every minute.
+enum HousekeepingTask: String, CaseIterable, Sendable {
+    case reports, planAlerts, unusualUsage, retention
+
+    /// What didn't happen, in plain language.
+    var failureSummary: String {
+        switch self {
+        case .reports: return "Scheduled reports couldn't be created."
+        case .planAlerts: return "Data plan alerts couldn't be checked."
+        case .unusualUsage: return "Unusual-usage alerts couldn't be checked."
+        case .retention: return "History older than your history setting couldn't be removed."
+        }
+    }
+}
+
+/// What one housekeeping run produced: alerts to show, and the checks that failed (with a plain-language reason).
+struct HousekeepingResult: Sendable {
+    var alerts: [(AlertCandidate, [String: String])] = []
+    var failures: [HousekeepingTask: String] = [:]
+}
+
 /// Central, main-actor view model. Live values come from `MonitorService`; history comes from SQLite
 /// via background queries. Views never touch the database directly.
 @MainActor
@@ -71,6 +92,18 @@ final class AppModel: ObservableObject {
     /// An edit or action that failed. Shown as an alert; the change was not made.
     @Published var actionError: ActionError?
     @Published private(set) var isDeletingData = false
+    /// Plain-language message when the latest history figures couldn't be read. nil after a successful read.
+    @Published private(set) var refreshError: String?
+    /// False until history has been read successfully once: until then the figures are unknown, not zero.
+    @Published private(set) var historyLoaded = false
+    /// When the figures on screen were read.
+    @Published private(set) var historyReadAt: Date?
+    /// Number of saved data plans that couldn't be read. They are kept unchanged, but not shown or counted.
+    @Published private(set) var unreadablePlanCount = 0
+    /// Background checks that have failed several times in a row, with the reason, in plain language.
+    @Published private(set) var housekeepingProblems: [HousekeepingTask: String] = [:]
+    /// The networks the Mac is on right now, as the monitor last saw them.
+    @Published private(set) var networksInUse: Set<String> = []
 
     // Live
     @Published var downloadRate: Double = 0
@@ -113,6 +146,10 @@ final class AppModel: ObservableObject {
     private var alertsInFlight: Set<String> = []
     private var alertsHandled: Set<String> = []
     private var alertRetryAfter: [String: Date] = [:]
+    /// Consecutive failed runs per housekeeping check. A check is reported once it fails this many times in a row,
+    /// so a single busy moment doesn't raise a warning.
+    private var housekeepingFailureRuns: [HousekeepingTask: Int] = [:]
+    private static let housekeepingFailuresBeforeNotice = 2
 
     init(settings: SettingsStore) {
         self.settings = settings
@@ -137,6 +174,31 @@ final class AppModel: ObservableObject {
     }
 
     var calendar: Calendar { settings.calendar }
+
+    /// One banner for the dashboard and the popover: history that couldn't be read and checks that keep failing.
+    var historyNotice: String? {
+        var parts: [String] = []
+        if let refreshError {
+            if historyLoaded, let at = historyReadAt {
+                parts.append(refreshError + " The figures shown are from \(Fmt.dateTime.string(from: at)). NETORA keeps trying.")
+            } else {
+                parts.append(refreshError + " Your usage figures will appear as soon as NETORA can read them. NETORA keeps trying.")
+            }
+        }
+        if unreadablePlanCount > 0 {
+            parts.append(Self.unreadablePlansMessage(unreadablePlanCount))
+        }
+        for task in HousekeepingTask.allCases {
+            if let reason = housekeepingProblems[task] { parts.append(task.failureSummary + " " + reason) }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    static func unreadablePlansMessage(_ count: Int) -> String {
+        count == 1
+            ? "1 saved data plan couldn't be read, so it isn't shown or counted. NETORA has kept it unchanged."
+            : "\(count) saved data plans couldn't be read, so they aren't shown or counted. NETORA has kept them unchanged."
+    }
 
     var primaryPlan: PlanStatus? {
         planStatuses.first { $0.plan.id.uuidString == settings.primaryPlanID } ?? planStatuses.first
@@ -215,6 +277,7 @@ final class AppModel: ObservableObject {
         session = u.session
         if let i = u.interfaces { interfaces = i }
         if let apps = u.apps { liveApps = apps }
+        if let inUse = u.networksInUse, inUse != networksInUse { networksInUse = inUse }
         if u.flushed { refresh() }
     }
 
@@ -239,7 +302,8 @@ final class AppModel: ObservableObject {
             let monthI = cal.monthInterval(containing: now)
             let last7 = UsagePeriod.last7Days.interval(now: now, calendar: cal)
             do {
-                let plans = try store.plans()
+                let planList = try store.loadPlans()
+                let plans = planList.plans
                 let calc = PlanCalculator(store: store, calendar: cal)
                 let result = (
                     today: try store.totals(in: todayI),
@@ -265,14 +329,20 @@ final class AppModel: ObservableObject {
                     self.planStatuses = result.statuses
                     self.networks = result.networks
                     self.heatmap = result.heatmap
+                    self.unreadablePlanCount = planList.unreadableIDs.count
+                    self.refreshError = nil
+                    self.historyLoaded = true
+                    self.historyReadAt = now
                     self.lastRefresh = now
                     if self.refreshAgain { self.refresh() }
                 }
             } catch {
-                // Keep the last figures that were read successfully rather than showing zeros.
+                // Keep the last figures that were read successfully rather than showing zeros, and say so.
                 StoreLog.failed("Refreshing usage history", error)
+                let message = StoreLog.message(error)
                 await MainActor.run {
                     self.refreshInFlight = false
+                    if epoch == self.dataEpoch { self.refreshError = message }
                     if self.refreshAgain || epoch != self.dataEpoch { self.refresh() }
                 }
             }
@@ -351,21 +421,33 @@ final class AppModel: ObservableObject {
         let schedule = settings.reportSchedule
         let retention = settings.retentionDays
         enqueueJob { [weak self] in
-            let pending = AppModel.runHousekeeping(store: store, calendar: cal, prefs: prefs, schedule: schedule, retention: retention)
-            await self?.finishHousekeeping(pending)
+            let result = AppModel.runHousekeeping(store: store, calendar: cal, prefs: prefs, schedule: schedule, retention: retention)
+            await self?.finishHousekeeping(result)
         }
     }
 
-    private func finishHousekeeping(_ pending: [(AlertCandidate, [String: String])]) {
-        for (a, info) in pending { deliver(a, userInfo: info) }
+    private func finishHousekeeping(_ result: HousekeepingResult) {
+        for (a, info) in result.alerts { deliver(a, userInfo: info) }
+        var problems: [HousekeepingTask: String] = [:]
+        for task in HousekeepingTask.allCases {
+            if let reason = result.failures[task] {
+                let runs = housekeepingFailureRuns[task, default: 0] + 1
+                housekeepingFailureRuns[task] = runs
+                if runs >= Self.housekeepingFailuresBeforeNotice { problems[task] = reason + " NETORA tries again every minute." }
+            } else {
+                housekeepingFailureRuns[task] = 0
+            }
+        }
+        if problems != housekeepingProblems { housekeepingProblems = problems }
         refresh()
     }
 
     /// Scheduled reports, plan alerts, unusual-usage alerts and retention. Runs in the job chain, off the main thread.
     nonisolated private static func runHousekeeping(store: UsageStore, calendar cal: Calendar, prefs: AlertPreferences,
-                                                    schedule: ReportSchedule, retention: Int) -> [(AlertCandidate, [String: String])] {
+                                                    schedule: ReportSchedule, retention: Int) -> HousekeepingResult {
         let now = Date()
         var alerts: [(AlertCandidate, [String: String])] = []
+        var failures: [HousekeepingTask: String] = [:]
         let builder = ReportBuilder(store: store, calendar: cal)
 
         // Reports (including any missed while asleep or closed). A report is only announced once it is saved.
@@ -395,12 +477,14 @@ final class AppModel: ObservableObject {
             }
         } catch {
             StoreLog.failed("Generating scheduled reports", error)
+            failures[.reports] = StoreLog.message(error)
         }
 
         // Plan alerts.
         do {
             let calc = PlanCalculator(store: store, calendar: cal)
-            for plan in try store.plans() where plan.isEnabled {
+            // Plans that can't be read are reported on the Data Plans page; the others are still checked.
+            for plan in try store.loadPlans().plans where plan.isEnabled {
                 let status = try calc.status(for: plan, now: now)
                 if prefs.allowanceAlerts,
                    let a = try AlertEngine.allowance(status: status, thresholds: AlertEngine.thresholds(global: prefs.thresholds, plan: plan),
@@ -419,6 +503,7 @@ final class AppModel: ObservableObject {
             }
         } catch {
             StoreLog.failed("Checking data plan alerts", error)
+            failures[.planAlerts] = StoreLog.message(error)
         }
 
         // Unusual usage vs. the previous 14 monitored days.
@@ -435,6 +520,7 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 StoreLog.failed("Checking for unusual usage", error)
+                failures[.unusualUsage] = StoreLog.message(error)
             }
         }
 
@@ -449,9 +535,10 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 StoreLog.failed("Removing history older than the retention period", error)
+                failures[.retention] = StoreLog.message(error)
             }
         }
-        return alerts
+        return HousekeepingResult(alerts: alerts, failures: failures)
     }
 
     // MARK: - Mutations
@@ -512,20 +599,20 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    /// Removes the network's name from history, plans and saved reports. Returns a message for the user if it failed.
-    func forgetNetworkName(_ id: String) -> String? {
-        var failure: String?
-        do {
-            try store.forgetNetworkName(id: id)
-        } catch let e as UsageStoreError where e.changeWasSaved {
-            // The name is gone from every record; only old copies in the file still wait to be overwritten.
-            StoreLog.failed("Clearing old copies after forgetting a network", e)
-        } catch {
-            StoreLog.failed("Forgetting a network name", error)
-            failure = StoreLog.message(error)
-        }
+    /// True while the Mac is on this network: its name can't be forgotten then, because new traffic would bring it back.
+    func isNetworkInUse(_ id: String) -> Bool {
+        if networksInUse.contains(id) { return true }
+        let c = connectivity
+        return c.wifiAssociated && id == NetworkProfile.wifiID(ssid: c.ssid)
+    }
+
+    /// Removes the network's name from history, plans, saved reports and readings not yet saved.
+    /// Runs after any report or alert job, and in order with sampling. Returns a message for the user if it failed.
+    func forgetNetworkName(_ id: String) async -> String? {
+        let monitor = self.monitor
+        let error = await enqueueJob({ await monitor.forgetNetworkName(id: id) }).value
         refresh()
-        return failure
+        return error.map(StoreLog.message)
     }
 
     /// Deletes all data. Waits for any running report or alert job, then deletes in order with sampling.

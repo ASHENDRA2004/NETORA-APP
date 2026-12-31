@@ -278,7 +278,11 @@ public struct PlanDraft: Equatable, Sendable {
         case .success(0): out.append(.zeroAllowance)
         case .success: break
         }
-        if criticalThreshold < warningThreshold { out.append(.criticalBelowWarning) }
+        // Compared as the whole percentages the sliders show: the two sliders have different ranges, so both at
+        // "90%" can differ in the last floating-point digit (0.8999999999999999 vs 0.9).
+        if AlertEngine.wholePercent(criticalThreshold) < AlertEngine.wholePercent(warningThreshold) {
+            out.append(.criticalBelowWarning)
+        }
         if !allNetworks && networkIDs.isEmpty { out.append(.noNetworkSelected) }
         if useDailyLimit {
             switch dailyResult {

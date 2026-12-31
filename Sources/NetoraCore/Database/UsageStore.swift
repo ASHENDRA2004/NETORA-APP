@@ -37,6 +37,45 @@ public struct UsageBatch: Sendable {
     public mutating func addCoverage(bucket: Int64, seconds: Int) {
         coverage[bucket, default: 0] += seconds
     }
+
+    /// After "Forget network name": moves readings not yet saved from `id` to the anonymous `newID`, and replaces
+    /// the network's profile with an anonymous one, so the next save can't write the name back.
+    public mutating func forgetNetwork(id: String, as newID: String) {
+        guard id != newID else { return }
+        let old = usage
+        usage = []
+        for var u in old {
+            if u.networkID == id { u.networkID = newID }
+            add(u)
+        }
+        var profiles: [NetworkProfile] = []
+        for var p in networks {
+            if p.id == id {
+                p.id = newID
+                p.name = NetworkProfile.forgottenName
+                p.customName = nil
+            }
+            if let i = profiles.firstIndex(where: { $0.id == p.id }) {
+                profiles[i].firstSeen = min(profiles[i].firstSeen, p.firstSeen)
+                profiles[i].lastSeen = max(profiles[i].lastSeen, p.lastSeen)
+            } else {
+                profiles.append(p)
+            }
+        }
+        networks = profiles
+    }
+}
+
+/// Every stored data plan that could be read, plus the IDs of any whose saved data couldn't be read.
+/// Unreadable plans are left in the database unchanged.
+public struct PlanList: Equatable, Sendable {
+    public var plans: [DataPlan]
+    public var unreadableIDs: [String]
+
+    public init(plans: [DataPlan] = [], unreadableIDs: [String] = []) {
+        self.plans = plans
+        self.unreadableIDs = unreadableIDs
+    }
 }
 
 public struct StoredReport: Identifiable, Codable, Equatable, Sendable {
@@ -655,10 +694,16 @@ public final class UsageStore: @unchecked Sendable {
     /// history rows, the profile, data plans' network lists and saved reports all move to a new anonymous ID
     /// labelled “Forgotten network”. Plans that included the network keep counting its traffic.
     /// Runs in one transaction. Returns the new anonymous ID (or `id` itself when there is no name to forget).
+    ///
+    /// Readings collected but not yet saved still carry `id`: the caller must move them to the returned ID
+    /// (`UsageBatch.forgetNetwork(id:as:)`) before they are recorded. Pass `newID` to know the ID in advance, which
+    /// matters when this throws `.savedButCleanupIncomplete`: the change was committed under that ID.
     @discardableResult
-    public func forgetNetworkName(id: String) throws -> String {
+    public func forgetNetworkName(id: String, as newID: String = NetworkProfile.newForgottenID()) throws -> String {
         guard id != NetworkProfile.unattributedID, !NetworkProfile.isForgotten(id) else { return id }
-        let newID = NetworkProfile.forgottenIDPrefix + UUID().uuidString
+        guard NetworkProfile.isForgotten(newID) else {
+            throw UsageStoreError.writeFailed(what: "the change to your networks", detail: "replacement ID \(newID) is not anonymous")
+        }
         try write("the change to your networks") {
             try db.transaction {
                 try db.prepare("UPDATE usage SET network_id = ? WHERE network_id = ?").run(newID, id)
@@ -732,11 +777,31 @@ public final class UsageStore: @unchecked Sendable {
 
     // MARK: - Plans
 
+    /// Every plan, or an error if any stored plan can't be read. Use `loadPlans()` to get the readable plans
+    /// even when one of them is damaged.
     public func plans() throws -> [DataPlan] {
+        let list = try loadPlans()
+        if let bad = list.unreadableIDs.first {
+            throw UsageStoreError.readFailed(what: "your data plans", detail: "plan \(bad) could not be decoded")
+        }
+        return list.plans
+    }
+
+    /// Reads plans one row at a time: a plan whose saved data can't be decoded is reported in `unreadableIDs`
+    /// instead of hiding every other plan. Nothing is changed in the database. Throws only if the table can't be read.
+    public func loadPlans() throws -> PlanList {
         try read("your data plans") {
-            try db.prepare("SELECT json FROM plans ORDER BY sort, rowid").map {
-                try JSONDecoder().decode(DataPlan.self, from: Data($0.string(0).utf8))
+            var list = PlanList()
+            let decoder = JSONDecoder()
+            try db.prepare("SELECT id, json FROM plans ORDER BY sort, rowid").query { row in
+                do {
+                    list.plans.append(try decoder.decode(DataPlan.self, from: Data(row.string(1).utf8)))
+                } catch {
+                    NSLog("NETORA: data plan %@ could not be read and was skipped: %@", row.string(0), "\(error)")
+                    list.unreadableIDs.append(row.string(0))
+                }
             }
+            return list
         }
     }
 

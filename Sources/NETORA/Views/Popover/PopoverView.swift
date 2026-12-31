@@ -14,6 +14,7 @@ struct PopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
+            if let notice = model.historyNotice { NoticeBanner(symbol: "exclamationmark.triangle", text: notice) }
             todaySection
             liveSection
             if let plan = model.primaryPlan { planSection(plan) }
@@ -41,6 +42,11 @@ struct PopoverView: View {
         }
     }
 
+    /// A history figure, or a dash while history has never been read (unknown is not zero).
+    private func historyBytes(_ bytes: UInt64) -> String {
+        model.historyLoaded ? ByteFormatter.string(bytes, style: unit) : "—"
+    }
+
     private var networkSymbol: String {
         guard model.connectivity.isConnected else { return "wifi.slash" }
         return model.connectivity.primaryKind.symbol
@@ -48,11 +54,11 @@ struct PopoverView: View {
 
     private var todaySection: some View {
         HStack(alignment: .bottom) {
-            StatValue(value: ByteFormatter.string(model.today.total, style: unit), caption: "Used today", size: 30)
+            StatValue(value: historyBytes(model.today.total), caption: "Used today", size: 30)
             Spacer()
             VStack(alignment: .trailing, spacing: 4) {
-                Label(ByteFormatter.string(model.today.rxBytes, style: unit), systemImage: "arrow.down")
-                Label(ByteFormatter.string(model.today.txBytes, style: unit), systemImage: "arrow.up").foregroundStyle(.secondary)
+                Label(historyBytes(model.today.rxBytes), systemImage: "arrow.down")
+                Label(historyBytes(model.today.txBytes), systemImage: "arrow.up").foregroundStyle(.secondary)
             }
             .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
             .labelStyle(TrailingIconLabelStyle())
@@ -94,7 +100,7 @@ struct PopoverView: View {
             HStack {
                 Text("LAST 7 DAYS").font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(.secondary)
                 Spacer()
-                Text(ByteFormatter.string(model.weekDays.reduce(0) { $0 + $1.total }, style: unit))
+                Text(historyBytes(model.weekDays.reduce(0) { $0 + $1.total }))
                     .font(.system(size: 10.5, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
             }
             Chart(model.weekDays) { d in

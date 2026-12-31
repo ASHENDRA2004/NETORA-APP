@@ -33,6 +33,24 @@ struct MonitorUpdate: Sendable {
     var flushed: Bool
     /// True right after "delete everything" succeeded: live charts and session totals start again.
     var dataWasReset = false
+    /// IDs of the networks the Mac is on right now (nil when the interfaces could not be read).
+    var networksInUse: Set<String>?
+}
+
+/// Why "Forget network name" was refused before anything was changed.
+enum ForgetNetworkError: LocalizedError, Equatable {
+    /// Its traffic would keep being recorded under the name, so the name would come straight back.
+    case networkInUse
+    /// The network counters couldn't be read, so NETORA can't tell whether the Mac is still on this network.
+    case couldNotCheckConnection
+
+    var errorDescription: String? {
+        switch self {
+        case .networkInUse: return "You're connected to this network. Disconnect from it first, then forget its name."
+        case .couldNotCheckConnection:
+            return "NETORA couldn't check which network your Mac is on right now, so the name wasn't forgotten. Nothing was changed. Try again in a moment."
+        }
+    }
 }
 
 /// Usage measured since launch, from memory (not rounded to 15-minute buckets).
@@ -62,6 +80,8 @@ final class MonitorService: @unchecked Sendable {
     private var started = false
     private var appSampleInFlight = false
     private var lastNetworkIDs: [String: String] = [:]
+    /// Networks the Mac was on at the last successful reading. Only used on `queue`.
+    private var networksInUse: Set<String> = []
     private var frontmostBundlePath: String?
     private var sessionStart = Date()
     private var interfaceReadFailures = 0
@@ -225,6 +245,40 @@ final class MonitorService: @unchecked Sendable {
         return nil
     }
 
+    /// Forgets a network's name, in order with sampling (on the monitor queue, between two readings), so no
+    /// save can run in between. Refused when the Mac is on that network right now. Readings not yet saved are moved
+    /// to the new anonymous ID, so they can't write the name back. Returns nil on success, otherwise the error.
+    func forgetNetworkName(id: String) async -> Error? {
+        await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: self.forgetNetworkNameOnQueue(id)) }
+        }
+    }
+
+    private func forgetNetworkNameOnQueue(_ id: String) -> Error? {
+        let now = Date()
+        // Take a reading first: traffic up to now joins the pending readings (and is anonymised with them),
+        // and `networksInUse` is current.
+        let reading = ingestInterfaces(at: now)
+        // Without a reading NETORA can't tell whether the Mac is still on this network, so it doesn't risk it.
+        guard reading != nil else { return ForgetNetworkError.couldNotCheckConnection }
+        guard !networksInUse.contains(id) else { return ForgetNetworkError.networkInUse }
+        // Unattributed traffic and already-forgotten networks have no name to forget: nothing is changed.
+        guard id != NetworkProfile.unattributedID, !NetworkProfile.isForgotten(id) else { return nil }
+        let newID = NetworkProfile.newForgottenID()
+        do {
+            try store.forgetNetworkName(id: id, as: newID)
+        } catch let e as UsageStoreError where e.changeWasSaved {
+            // The name is gone from every record; only old copies in the file still wait to be overwritten.
+            StoreLog.failed("Clearing old copies after forgetting a network", e)
+        } catch {
+            StoreLog.failed("Forgetting a network name", error)
+            return error
+        }
+        engine.forgetNetwork(id: id, as: newID)
+        for (bsd, last) in lastNetworkIDs where last == id { lastNetworkIDs[bsd] = newID }
+        return nil
+    }
+
     // MARK: - Sampling
 
     private func tick() {
@@ -239,7 +293,7 @@ final class MonitorService: @unchecked Sendable {
         if flushSchedule.isDue(at: now) { flushed = flushOnQueue(at: now) }
 
         publish(MonitorUpdate(sample: reading?.sample, session: engine.session, interfaces: reading?.statuses,
-                              apps: liveApps, flushed: flushed))
+                              apps: liveApps, flushed: flushed, networksInUse: reading == nil ? nil : networksInUse))
     }
 
     /// Reads the interface counters. Returns nil if the read failed: the failed interval is then not credited
@@ -259,15 +313,19 @@ final class MonitorService: @unchecked Sendable {
             interfaceReadFailures = 0
         }
 
+        var inUse = currentNetworkIDs(at: now)
         let sample = engine.ingest(snaps, at: now) { [self] bsd in
             let profile = network.profile(forInterface: bsd, at: now)
             let newID = profile?.id ?? ""
+            if !newID.isEmpty { inUse.insert(newID) }
             defer { lastNetworkIDs[bsd] = newID }
             // If the interface changed network during this interval we cannot tell which network
             // carried the bytes: leave them unattributed rather than guess.
             if let old = lastNetworkIDs[bsd], old != newID { return nil }
             return profile
         }
+
+        networksInUse = inUse
 
         let state = network.state
         let statuses = snaps
@@ -278,6 +336,14 @@ final class MonitorService: @unchecked Sendable {
                                 downloadRate: sample?.perInterface[s.name]?.rx ?? 0, uploadRate: sample?.perInterface[s.name]?.tx ?? 0)
             }
         return (sample, statuses)
+    }
+
+    /// The networks of the interfaces macOS reports as usable now (and the Wi‑Fi network, while associated).
+    private func currentNetworkIDs(at now: Date) -> Set<String> {
+        let state = network.state
+        var interfaces = Set(state.activeInterfaces)
+        if state.wifiAssociated, let wifi = state.wifiInterface { interfaces.insert(wifi) }
+        return Set(interfaces.compactMap { network.profile(forInterface: $0, at: now)?.id })
     }
 
     private func noteInterfaceReadFailure(_ error: Error) {

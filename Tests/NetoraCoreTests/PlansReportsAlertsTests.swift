@@ -183,7 +183,7 @@ struct ReportTests {
         #expect(r.trendBytesPerDay > 0)
         #expect(r.coverage.daysWithoutData.isEmpty)
 
-        let csv = ReportExporter.csv(r, calendar: c)
+        let csv = ReportExporter.csv(r, period: .weekly, calendar: c)
         #expect(csv.contains("total,28700"))
         let json = try ReportExporter.json(r)
         let decoded = try ReportExporter.decoder().decode(WeeklyReport.self, from: json)

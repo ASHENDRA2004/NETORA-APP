@@ -91,8 +91,9 @@ struct DataPlansPage: View {
     }
 
     private func scopeText(_ plan: DataPlan) -> String {
-        if plan.networkIDs.isEmpty { return "Applies to all networks" }
-        let names = plan.networkIDs.map { id in model.networks.first { $0.id == id }?.displayName ?? id }
+        if plan.appliesToAllNetworks { return "Applies to all networks" }
+        if plan.networkIDs.isEmpty { return "Applies to no networks: edit the plan to choose one" }
+        let names = plan.networkIDs.map { PlanEditor.networkName($0, profiles: model.networks) }
         return "Applies to: " + names.joined(separator: ", ")
     }
 
@@ -105,90 +106,107 @@ struct DataPlansPage: View {
 }
 
 struct PlanEditor: View {
-    @State var plan: DataPlan
+    let plan: DataPlan
     var networks: [NetworkProfile]
     var onSave: (DataPlan) -> Void
     var onCancel: () -> Void
     @EnvironmentObject var settings: SettingsStore
-    @State private var limitText = ""
-    @State private var dailyText = ""
-    @State private var useDaily = false
-    @State private var useOffPeak = false
-    @State private var offStart = 0
-    @State private var offEnd = 8
-    @State private var offLimitText = ""
-    @State private var allNetworks = true
+    /// Created when the sheet appears, so the allowance text uses the unit style in Settings.
+    @State private var draft: PlanDraft?
+
+    /// A readable name for a network ID, including IDs that no longer have a profile.
+    static func networkName(_ id: String, profiles: [NetworkProfile]) -> String {
+        if let p = profiles.first(where: { $0.id == id }) { return p.displayName }
+        if NetworkProfile.isForgotten(id) { return NetworkProfile.forgottenName }
+        if id == NetworkProfile.hiddenWiFiID { return "Wi‑Fi (name hidden)" }
+        if id == NetworkProfile.legacyUnknownWiFiID { return NetworkProfile.legacyUnknownWiFiName }
+        if id == NetworkProfile.unattributedID { return "Unattributed (gaps / sleep)" }
+        return id + " (removed)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Data Plan").font(.system(size: 16, weight: .semibold)).padding([.horizontal, .top], 20)
-            Form {
-                Section {
-                    TextField("Name", text: $plan.name)
-                    TextField("Monthly allowance", text: $limitText, prompt: Text("e.g. 100 GB"))
-                    Stepper("Billing cycle resets on day \(plan.resetDay)", value: $plan.resetDay, in: 1...31)
-                    Text("Days past the end of a short month reset on its last day.").font(.system(size: 10)).foregroundStyle(.secondary)
-                }
-                Section("Alert thresholds") {
-                    Slider(value: $plan.warningThreshold, in: 0.5...0.99, step: 0.01) { Text("Warning \(Fmt.percent(plan.warningThreshold))") }
-                    Slider(value: $plan.criticalThreshold, in: 0.6...1.0, step: 0.01) { Text("Critical \(Fmt.percent(plan.criticalThreshold))") }
-                }
-                Section("Networks") {
-                    Toggle("All networks (including unattributed traffic)", isOn: $allNetworks)
-                    if !allNetworks {
-                        if networks.isEmpty { Text("No networks recorded yet.").foregroundStyle(.secondary) }
-                        ForEach(networks) { n in
-                            Toggle(n.displayName, isOn: Binding(
-                                get: { plan.networkIDs.contains(n.id) },
-                                set: { on in
-                                    if on { plan.networkIDs.append(n.id) } else { plan.networkIDs.removeAll { $0 == n.id } }
-                                }))
-                        }
-                    }
-                }
-                Section("Optional limits") {
-                    Toggle("Daily usage limit", isOn: $useDaily)
-                    if useDaily { TextField("Daily limit", text: $dailyText, prompt: Text("e.g. 3 GB")) }
-                    Toggle("Separate off-peak allowance", isOn: $useOffPeak)
-                    if useOffPeak {
-                        Picker("Off-peak starts", selection: $offStart) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }
-                        Picker("Off-peak ends", selection: $offEnd) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }
-                        TextField("Off-peak allowance", text: $offLimitText, prompt: Text("e.g. 50 GB"))
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            HStack {
-                if ByteFormatter.parse(limitText) == nil {
-                    Text("Enter an allowance like “100 GB”.").font(.system(size: 11)).foregroundStyle(.orange)
-                }
+            if let binding = Binding($draft) {
+                form(binding)
+                footer(binding.wrappedValue)
+            } else {
                 Spacer()
-                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
-                Button("Save") { save() }.keyboardShortcut(.defaultAction).disabled(ByteFormatter.parse(limitText) == nil || plan.name.isEmpty)
             }
-            .padding(20)
         }
-        .frame(width: 520, height: 640)
-        .onAppear {
-            limitText = ByteFormatter.string(plan.limitBytes, style: settings.unitStyle)
-            useDaily = plan.dailyLimitBytes != nil
-            dailyText = plan.dailyLimitBytes.map { ByteFormatter.string($0, style: settings.unitStyle) } ?? ""
-            useOffPeak = plan.offPeak != nil
-            offStart = plan.offPeak?.startHour ?? 0
-            offEnd = plan.offPeak?.endHour ?? 8
-            offLimitText = plan.offPeak.map { ByteFormatter.string($0.limitBytes, style: settings.unitStyle) } ?? ""
-            allNetworks = plan.networkIDs.isEmpty
-        }
+        .frame(width: 520, height: 660)
+        .onAppear { if draft == nil { draft = PlanDraft(plan: plan, style: settings.unitStyle) } }
     }
 
-    private func save() {
-        guard let limit = ByteFormatter.parse(limitText) else { return }
-        var p = plan
-        p.limitBytes = limit
-        p.criticalThreshold = max(p.criticalThreshold, p.warningThreshold)
-        p.dailyLimitBytes = useDaily ? ByteFormatter.parse(dailyText) : nil
-        p.offPeak = useOffPeak ? OffPeakWindow(startHour: offStart, endHour: offEnd, limitBytes: ByteFormatter.parse(offLimitText) ?? 0) : nil
-        if allNetworks { p.networkIDs = [] }
-        onSave(p)
+    /// Networks to offer: every known profile, plus networks the plan already lists that have no profile
+    /// (removed or forgotten), so they stay visible and can be turned off.
+    private func networkChoices(_ d: PlanDraft) -> [(id: String, name: String)] {
+        var out = networks.map { (id: $0.id, name: $0.displayName) }
+        for id in d.networkIDs where !out.contains(where: { $0.id == id }) {
+            out.append((id: id, name: Self.networkName(id, profiles: networks)))
+        }
+        return out
+    }
+
+    private func form(_ d: Binding<PlanDraft>) -> some View {
+        Form {
+            Section {
+                TextField("Name", text: d.name)
+                TextField("Monthly allowance", text: d.limitText, prompt: Text("e.g. 100 GB"))
+                Stepper("Billing cycle resets on day \(d.wrappedValue.resetDay)", value: d.resetDay, in: 1...31)
+                Text("Days past the end of a short month reset on its last day.").font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            Section("Alert thresholds") {
+                Slider(value: d.warningThreshold, in: 0.5...0.99, step: 0.01) { Text("Warning \(Fmt.percent(d.wrappedValue.warningThreshold))") }
+                Slider(value: d.criticalThreshold, in: 0.6...1.0, step: 0.01) { Text("Critical \(Fmt.percent(d.wrappedValue.criticalThreshold))") }
+            }
+            Section("Networks") {
+                Toggle("All networks (including unattributed traffic)", isOn: d.allNetworks)
+                if !d.wrappedValue.allNetworks {
+                    let choices = networkChoices(d.wrappedValue)
+                    if choices.isEmpty { Text("No networks recorded yet. Turn on “All networks”, or wait until NETORA has seen a network.").foregroundStyle(.secondary) }
+                    ForEach(choices, id: \.id) { n in
+                        Toggle(n.name, isOn: Binding(
+                            get: { d.wrappedValue.networkIDs.contains(n.id) },
+                            set: { on in
+                                if on {
+                                    if !d.wrappedValue.networkIDs.contains(n.id) { d.wrappedValue.networkIDs.append(n.id) }
+                                } else {
+                                    d.wrappedValue.networkIDs.removeAll { $0 == n.id }
+                                }
+                            }))
+                    }
+                }
+            }
+            Section("Optional limits") {
+                Toggle("Daily usage limit", isOn: d.useDailyLimit)
+                if d.wrappedValue.useDailyLimit { TextField("Daily limit", text: d.dailyText, prompt: Text("e.g. 3 GB")) }
+                Toggle("Separate off-peak allowance", isOn: d.useOffPeak)
+                if d.wrappedValue.useOffPeak {
+                    Picker("Off-peak starts", selection: d.offPeakStart) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }
+                    Picker("Off-peak ends", selection: d.offPeakEnd) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }
+                    TextField("Off-peak allowance", text: d.offPeakLimitText, prompt: Text("e.g. 50 GB"))
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func footer(_ d: PlanDraft) -> some View {
+        let problems = d.problems
+        return HStack(alignment: .top) {
+            if let first = problems.first {
+                Text(first.message + (problems.count > 1 ? " (\(problems.count - 1) more to fix)" : ""))
+                    .font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+            Button("Save") {
+                if case .success(let p) = d.makePlan() { onSave(p) }
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(!problems.isEmpty)
+        }
+        .padding(20)
     }
 }
